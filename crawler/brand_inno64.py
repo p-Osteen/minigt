@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import json
 import logging
 import urllib.parse
@@ -7,11 +8,12 @@ import unicodedata
 from typing import List, Dict, Set, Optional
 from bs4 import BeautifulSoup
 
+from crawler.retailers import parse_retailer_page, retailer_tasks
 from crawler.utils import (
+    cell_text,
+    expand_table,
     clean_fandom_image_url,
-    get_row_product_images,
-    parse_my64_list,
-    parse_my64_detail
+    get_row_product_images
 )
 
 logger = logging.getLogger("crawler")
@@ -56,7 +58,9 @@ def _fix_mojibake(text: str) -> str:
 
 
 class Inno64BrandHandler:
-    """Crawls INNO64 models from local HTML files, official WooCommerce site, and my64.com.my."""
+    """Crawls INNO64 models from local HTML files, the official shop, the wiki and retailers."""
+    STORE_API = "https://www.inno-models.com/wp-json/wc/store/v1/products?per_page=100&page={page}"
+
     def __init__(self, crawler):
         self.crawler = crawler
 
@@ -66,8 +70,6 @@ class Inno64BrandHandler:
         # 1. Discover from local reference HTML files
         ref_dir = os.path.join(os.path.dirname(__file__), "..", "reference_htmls")
         inno_shop_local = os.path.join(ref_dir, "1. Shop All Collectible Model Cars Online _ Inno Models.html")
-        inno64_local = os.path.join(ref_dir, "2. Model Cars Online Malaysia __ INNO64.html")
-        inno18r_local = os.path.join(ref_dir, "3.Model Cars Online Malaysia __ INNO18-R.html")
 
         if os.path.exists(inno_shop_local):
             try:
@@ -93,48 +95,43 @@ class Inno64BrandHandler:
             except Exception as e:
                 logger.error(f"Failed parsing WooCommerce local shop: {e}")
 
-        # 2. Local my64 INNO64 & INNO18-R
-        if os.path.exists(inno64_local):
-            try:
-                with open(inno64_local, "r", encoding="utf-8") as f:
-                    html = f.read()
-                pending.extend(parse_my64_list(self.crawler, html, "26", "INNO64"))
-            except Exception as e:
-                logger.error(f"Failed parsing local my64 INNO64: {e}")
-
-        if os.path.exists(inno18r_local):
-            try:
-                with open(inno18r_local, "r", encoding="utf-8") as f:
-                    html = f.read()
-                pending.extend(parse_my64_list(self.crawler, html, "27", "INNO64"))
-            except Exception as e:
-                logger.error(f"Failed parsing local my64 INNO18-R: {e}")
-
-        # 3. Live WooCommerce and my64 queues
+        # 2. Official shop
+        # The /shop/ listing now redirects to the homepage; the public WooCommerce
+        # Store API returns the whole catalog instead.
         pending.append({
-            "source": "woocommerce_list",
-            "url": "https://inno-models.com/shop/",
-            "meta": {}
+            "source": "woocommerce_api",
+            "url": self.STORE_API.format(page=1),
+            "meta": {"page": 1}
         })
-        pending.append({
-            "source": "my64_list",
-            "url": "https://www.my64.com.my/usr/product.aspx?pgid=4&grpid=26&lang=en&pg=1",
-            "meta": {"toy_brand": "INNO64", "grp_id": "26", "page": 1}
-        })
-        pending.append({
-            "source": "my64_list",
-            "url": "https://www.my64.com.my/usr/product.aspx?pgid=4&grpid=27&lang=en&pg=1",
-            "meta": {"toy_brand": "INNO64", "grp_id": "27", "page": 1}
-        })
+        # 3. INNO64 wiki: the only source with real release dates
+        res = self.crawler.fetch_url(
+            "https://inno64.fandom.com/api.php?action=query&list=allpages&aplimit=500&format=json", use_cache=False
+        )
+        for p in json.loads(res).get("query", {}).get("allpages", []) if res else []:
+            pending.append({
+                "source": "fandom",
+                "url": "https://inno64.fandom.com/api.php?action=parse"
+                       f"&page={urllib.parse.quote(p['title'])}&format=json&prop=text",
+                "meta": {"page_name": p["title"]}
+            })
 
-        return pending
+        return pending + retailer_tasks("INNO64")
 
     def parse_task(self, html_or_json: str, task: Dict) -> Optional[List[Dict]]:
         source = task["source"]
         meta = task["meta"]
         url = task["url"]
 
-        if source == "woocommerce_list":
+        if source == "retailer":
+            return parse_retailer_page(self.crawler, html_or_json, task, "INNO64", self._detect_car_brand)
+
+        elif source == "fandom":
+            self._parse_fandom_page(html_or_json)
+
+        elif source == "woocommerce_api":
+            return self._parse_store_api(html_or_json, meta["page"])
+
+        elif source == "woocommerce_list":
             soup = BeautifulSoup(html_or_json, "lxml")
             new_tasks = []
             
@@ -157,13 +154,108 @@ class Inno64BrandHandler:
         elif source == "woocommerce_detail":
             self._parse_woocommerce_detail(html_or_json, url)
 
-        elif source == "my64_list":
-            return parse_my64_list(self.crawler, html_or_json, meta["grp_id"], meta["toy_brand"])
-
-        elif source == "my64_detail":
-            parse_my64_detail(self.crawler, html_or_json, url, meta["toy_brand"], meta["grp_id"])
-
         return None
+
+    def _parse_fandom_page(self, payload: str) -> None:
+        text = json.loads(payload).get("parse", {}).get("text", {}).get("*", "")
+        for table in BeautifulSoup(text, "lxml").find_all("table"):
+            rows = expand_table(table)
+            if not rows:
+                continue
+            col = {cell_text(rows[0], i).lower(): i for i in range(len(rows[0]))}
+            if "sku" not in col or "description" not in col:
+                continue
+            for row in rows[1:]:
+                sku = cell_text(row, col["sku"])
+                name = cell_text(row, col["description"])
+                if not re.match(r"IN(64|18)", sku, re.I) or not name:
+                    continue
+                for extra in ("notes", "color"):
+                    value = cell_text(row, col.get(extra, -1))
+                    if value and len(value) <= 60 and value.lower() not in name.lower():
+                        name = f"{name} - {value}"
+                        break
+                photo = row[col["photo"]] if col.get("photo", len(row)) < len(row) else None
+                year = re.search(r"20[12]\d", cell_text(row, col.get("date", -1)))
+                self.crawler._save_or_merge_product(
+                    item_number=sku,
+                    product_name=name,
+                    brand=self._detect_car_brand(name),
+                    scale="1:64",
+                    series="Diecast",
+                    img_urls=get_row_product_images(photo) if photo else [],
+                    source="fandom",
+                    release_year=int(year.group()) if year else None,
+                    release_year_confidence="confirmed" if year else None,
+                    status="Released",
+                    toy_brand="INNO64",
+                )
+
+    def _parse_store_api(self, payload: str, page: int) -> Optional[List[Dict]]:
+        products = json.loads(payload)
+        if not products:
+            return None
+
+        for p in products:
+            name = self._clean_inno_name(html.unescape(p.get("name") or ""))
+            img_urls = [i["src"] for i in p.get("images", []) if i.get("src")]
+            sku = html.unescape(p.get("sku") or "").strip()
+            if not sku:
+                sku = self._sku_from_images(img_urls) or re.sub(r"[^A-Z0-9]", "", p["slug"].upper())[:40]
+            if not name or not sku:
+                continue
+
+            categories = [html.unescape(c["name"]) for c in p.get("categories", [])]
+            scales = [
+                t["name"] for a in p.get("attributes", []) if a.get("name") == "Scale"
+                for t in a.get("terms", [])
+            ]
+            scale = scales[0].replace("/", ":") if scales else "1:64"
+            if re.search(r"1[:/]18", name) or sku.upper().startswith("IN18"):
+                scale = "1:18"
+
+            # The upload folder is the only release date hint the shop exposes. Uploads
+            # before September 2025 are the bulk import of the back catalog.
+            release_year = None
+            if img_urls:
+                m = re.search(r"/uploads/(20\d{2})/(\d{2})/", img_urls[0])
+                if m and (int(m.group(1)), int(m.group(2))) >= (2025, 9):
+                    release_year = int(m.group(1))
+
+            attributes = {"vehicle_type": ",".join(categories)} if categories else {}
+            description = BeautifulSoup(p.get("description") or "", "lxml").get_text(" ", strip=True)
+            if description:
+                attributes["description"] = self._clean_inno_name(description)
+
+            self.crawler._save_or_merge_product(
+                item_number=sku,
+                product_name=name,
+                brand=self._detect_car_brand(name),
+                scale=scale,
+                series=categories[0] if categories else "Regular",
+                img_urls=img_urls,
+                source="official",
+                release_year=release_year,
+                release_year_confidence="inferred" if release_year else None,
+                status="Released",
+                toy_brand="INNO64",
+                attributes=attributes
+            )
+
+        return [{
+            "source": "woocommerce_api",
+            "url": self.STORE_API.format(page=page + 1),
+            "meta": {"page": page + 1}
+        }]
+
+    @staticmethod
+    def _sku_from_images(img_urls: List[str]) -> str:
+        """Product shots are named after the model code, e.g. IN64-R32-RED-1.jpg."""
+        for url in img_urls:
+            m = re.search(r"/((?:IN64|IN18)[^/]*?)(?:-\d{1,2})*\.\w+$", url, re.I)
+            if m:
+                return m.group(1).upper()
+        return ""
 
     def _parse_woocommerce_detail(self, html_or_json: str, url: str) -> None:
         soup = BeautifulSoup(html_or_json, "lxml")
@@ -266,10 +358,7 @@ class Inno64BrandHandler:
         elif "1:43" in product_name or "1/43" in product_name:
             scale = "1:43"
 
-        status = "Released"
-        stock_html = soup.find(class_=re.compile(r"(out-of-stock|backorder)", re.I))
-        if stock_html:
-            status = "Pre-Order"
+        status = "Released"  # nearly everything here is "out of stock"; that is not a pre-order
 
         # Extract clean description text
         desc_tag = soup.find(class_=re.compile(r"(product-description|woocommerce-product-details__short-description|description)", re.I))

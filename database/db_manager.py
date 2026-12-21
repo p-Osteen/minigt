@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker, Session
 from database.models import (
     Base, MiniGTProduct, PopRaceProduct,
     TarmacWorksProduct, Inno64Product, TrendsHobbyProduct,
-    get_product_model
+    BRAND_MODELS, get_product_model
 )
 
 DB_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -93,10 +93,46 @@ def migrate_to_separate_tables() -> None:
         logger.info("Old 'products' table dropped successfully.")
 
 
+# MyMiniGT's former image server. Dropping these URLs lets the next crawl fill the gap.
+DEAD_IMAGE_HOST = "easypanel.host"
+
+
+def seed_from_json() -> None:
+    """
+    Fills empty brand tables from the committed JSON exports. products.db is not in
+    git, so without this a scrape on a fresh clone would drop every model that its
+    source no longer lists.
+    """
+    columns = {c.name for c in MiniGTProduct.__table__.columns}
+    derived = {"manufacturer", "year"}
+    for toy_brand, model_cls in BRAND_MODELS.items():
+        path = brand_json_path(toy_brand)
+        if not os.path.exists(path):
+            continue
+        with get_db_session() as session:
+            if session.query(model_cls).first():
+                continue
+            with open(path, encoding="utf-8") as f:
+                rows = json.load(f)
+            for row in rows:
+                extra = {k: v for k, v in row.items() if k not in columns | derived}
+                fields = {k: v for k, v in row.items() if k in columns and k != "images"}
+                product = model_cls(**fields, attributes=json.dumps(extra, ensure_ascii=False) if extra else None)
+                product.set_images([u for u in row.get("images") or [] if DEAD_IMAGE_HOST not in u])
+                session.add(product)
+            logger.info(f"Seeded {len(rows)} {toy_brand} models from {os.path.basename(path)}")
+
+
+def brand_json_path(toy_brand: str) -> str:
+    slug = toy_brand.lower().replace(" ", "")
+    return os.path.join(DB_DIR, f"products_{slug}.json")
+
+
 def init_db() -> None:
     """Creates database tables and indexes if they do not exist, migrating columns if needed."""
     try:
         migrate_to_separate_tables()
+        seed_from_json()
         logger.info("SQLite database tables and indexes initialized.")
     except Exception as e:
         logger.error(f"Failed to initialize database: {e}")
@@ -121,10 +157,10 @@ def get_db_session() -> Generator[Session, None, None]:
 def deduplicate_database() -> None:
     """
     Performs comprehensive deduplication across all brands (MINI GT, Pop Race,
-    Tarmac Works, INNO64, Trends Hobby).
+    Tarmac Works, INNO64). Trends Hobby is skipped: it mirrors a curated list.
     Handles:
-    - Base SKU matches (stripping prefixes like TH-, MGT, PR64-, IN64- and punctuation).
-    - Slug / dummy SKUs vs real manufacturer SKUs (e.g. TH-164PORSCHE911GT3REMA vs TH-241084K).
+    - Base SKU matches (stripping prefixes like MGT, PR64-, IN64- and punctuation).
+    - Slug / dummy SKUs vs real manufacturer SKUs.
     - Identical primary image and title duplicates across different scraped sources.
     - Suffix variants (-L vs -R for MINI GT).
     Preserves all rich metadata and images onto the winning record before deleting duplicates.
@@ -143,6 +179,40 @@ def deduplicate_database() -> None:
             cs = clean_sku(s)
             cs = re.sub(r'^(TH|PR64|PR|TW|IN64|IN|MGT)', '', cs)
             return cs
+
+        def canonical_code(s: str) -> str:
+            """One code per MINI GT model: S0012 = MGTS0012, MGT00024L/R = MGT00024, KHMG0014 = KHMG014."""
+            cs = clean_sku(s)
+            # Qube Cars: the official site moved from QZ00101 to 001QZ00101
+            cs = re.sub(r'^\d{3}(QZ\d{5})$', r'\1', cs)
+            cs = re.sub(r'^S(\d{4})$', r'MGTS\1', cs)
+            cs = re.sub(r'^MGT0(\d{5})', r'MGT\1', cs)
+            cs = re.sub(r'^KHMG1(0\d{2})$', r'KHC0\1', cs)  # Kaido customs were renumbered
+            cs = re.sub(r'^KHMG0(\d{3})$', r'KHMG\1', cs)
+            return re.sub(r'^(MGT\d{5}|KHMG\d{3})[A-Z]\w*$', r'\1', cs)
+
+        def is_not_a_model(p, brand: str) -> bool:
+            """Rows that never were a model car: placeholders, merchandise, misread cells."""
+            name = re.sub(r'\s+', ' ', p.product_name or '').strip()
+            if re.fullmatch(r'(bbr\w+ )?(not presented|cancelled (model|set)|[rl]hd)', name, re.I):
+                return True
+            code = p.item_number
+            if brand == "MINI GT":
+                return not re.search(r'\d', code)
+            if code.startswith('MY64') or 'product#' in name.lower():
+                return True
+            # Line overviews ("T64S-001 Schuco - Volkswagen T3") list castings, not models
+            if brand == "Tarmac Works" and p.source == "fandom" and re.fullmatch(r'T\d\d[A-Z]{0,2}\d{3}', code):
+                return True
+            if brand == "Tarmac Works" and p.source == "shopify" and not re.match(r'(T\d\d|JC64|IXCF)', code):
+                product_type = json.loads(p.attributes or '{}').get("product_type", "")
+                return product_type != "1/64 Diecast" or bool(re.search(r'bundle|membership|bag charm', name, re.I))
+            return False
+
+        def title_overlap(t1: str, t2: str) -> float:
+            """Share of the shorter title's words that the other title also has."""
+            w1, w2 = set(t1.split()), set(t2.split())
+            return len(w1 & w2) / min(len(w1), len(w2)) if w1 and w2 else 0.0
 
         def normalize_title(name: str) -> str:
             if not name: return ""
@@ -175,9 +245,6 @@ def deduplicate_database() -> None:
 
         def is_slug_or_dummy_sku(sku: str, brand: str) -> bool:
             sku = sku.upper()
-            if brand == "Trends Hobby":
-                if sku.startswith("TH-164") or sku.startswith("164SCALE") or "PORSCHE" in sku or "LAMBORGHINI" in sku or "2PCSSET" in sku:
-                    return True
             if brand == "INNO64":
                 if sku.startswith("DSC") or sku in ("A90MG", "MAGGTDRAWINPRO", "F40LBWHITE02"):
                     return True
@@ -187,16 +254,7 @@ def deduplicate_database() -> None:
             if not sku: return 0
             sku = sku.strip()
             score = 100
-            if brand == "Trends Hobby":
-                if re.match(r'^TH-\d{5,}[A-Z]?$', sku):
-                    score += 60
-                elif re.match(r'^\d{5,}[A-Z]?$', sku):
-                    score += 30
-                elif sku.startswith("TH-"):
-                    score += 20
-                if "164" in sku or "PORSCHE" in sku or "LAMBORGHINI" in sku or len(sku) > 15:
-                    score -= 50
-            elif brand == "INNO64":
+            if brand == "INNO64":
                 if re.match(r'^IN64-?[A-Z0-9]+', sku):
                     score += 50
                 if sku.startswith("DSC") or "X1080" in sku:
@@ -206,7 +264,9 @@ def deduplicate_database() -> None:
                     score += 30
                 elif sku.startswith("MGT"):
                     score += 20
-                elif sku.startswith("KHMG"):
+                elif sku.startswith("KHC"):
+                    score += 30
+                elif sku.startswith(("KHMG", "QZ")):
                     score += 20
             elif brand == "Pop Race":
                 if re.match(r'^PR64\d{4,}$', sku):
@@ -218,8 +278,8 @@ def deduplicate_database() -> None:
             return score
 
         def check_duplicate(p1, p2, brand_name: str):
-            s1 = (p1.scale or "1:64").strip()
-            s2 = (p2.scale or "1:64").strip()
+            s1 = (p1.scale or "1:64").strip().replace("N/A", "1:64")
+            s2 = (p2.scale or "1:64").strip().replace("N/A", "1:64")
             if s1 != s2:
                 return False, None
             if (p1.item_number.startswith('T64') and p2.item_number.startswith('T43')) or \
@@ -242,18 +302,10 @@ def deduplicate_database() -> None:
                 if t1 == t2 or p1.brand == p2.brand or t1 in t2 or t2 in t1:
                     return True, f"Base SKU match: '{bs1}'"
 
-            # Condition 2: Same primary image
-            if img1 and img2 and img1 == img2:
-                if t1 == t2:
-                    return True, f"Identical Image & Title: '{t1[:30]}'"
-                w1, w2 = set(t1.split()), set(t2.split())
-                shared = w1 & w2
-                if (t1 in t2 or t2 in t1 or len(shared) >= 3):
-                    models = {'skyline', 'laurel', 'civic', 'integrale', 'supra', 'rx7', 'chaser', 'fairlady', 'nsx'}
-                    models1 = w1 & models
-                    models2 = w2 & models
-                    if not (models1 and models2 and models1 != models2):
-                        return True, f"Identical Image & Compatible Vehicle: '{img1}'"
+            # Condition 2: Same primary image. The titles must match too: wikis and shops
+            # reuse one photo (event logos, colour line-ups) for different models.
+            if img1 and img1 == img2 and t1 == t2:
+                return True, f"Identical Image & Title: '{t1[:30]}'"
 
             # Condition 3: One is a slug/dummy SKU and other is real SKU with matching title
             is_dummy1 = is_slug_or_dummy_sku(p1.item_number, brand_name)
@@ -267,15 +319,43 @@ def deduplicate_database() -> None:
                 c1, c2 = clean_sku(p1.item_number), clean_sku(p2.item_number)
                 if (c1 == 'MGT' + c2 or c2 == 'MGT' + c1) and (t1 == t2 or t1 in t2 or t2 in t1):
                     return True, f"MINI GT Prefix match: '{c1}' vs '{c2}'"
+                # Same number but no word in common means one source recycled the number
+                if canonical_code(p1.item_number) == canonical_code(p2.item_number):
+                    # L/R only marks the steering side; other suffixes (LB★Store code, SP,
+                    # BL2...) may be a different livery, so those need a matching title
+                    steering = re.fullmatch(r'\w+?\d[LR]?', c1) and re.fullmatch(r'\w+?\d[LR]?', c2)
+                    if c1.startswith(('S', 'MGTS')) or title_overlap(t1, t2) >= (0.2 if steering else 0.7):
+                        return True, f"MINI GT code variants: '{c1}' vs '{c2}'"
+                # MyMiniGT only has the first part of a Qube Cars number (QZ012 = 012QZ00702)
+                for short, full in ((c1, c2), (c2, c1)):
+                    if re.fullmatch(r'QZ\d{3}', short) and full.startswith(short[2:] + 'QZ'):
+                        return True, f"Qube Cars number: '{short}' vs '{full}'"
                 m1 = re.match(r"^([A-Z0-9]+?)[\s-]*([RL])$", p1.item_number.strip().upper())
                 m2 = re.match(r"^([A-Z0-9]+?)[\s-]*([RL])$", p2.item_number.strip().upper())
                 if m1 and m2 and m1.group(1) == m2.group(1):
                     return True, f"MINI GT L/R Base Code: '{m1.group(1)}'"
 
-            # Condition 5: Exact normalized title match in Trends Hobby (different stores)
-            if brand_name == "Trends Hobby":
-                if t1 and t2 and t1 == t2 and len(t1) >= 15:
-                    return True, f"Trends Hobby identical title: '{t1[:30]}'"
+            same_words = len(t1.split()) >= 2 and set(t1.split()) == set(t2.split())
+
+            # The Pop Race wiki lists older models under an S-code (S1301) and a PR64 code
+            if brand_name == "Pop Race" and same_words:
+                if bool(re.match(r'S\d', p1.item_number)) != bool(re.match(r'S\d', p2.item_number)):
+                    return True, f"Pop Race S-code vs model number: '{t1[:30]}'"
+
+            # Tarmac sells some models a second time as an "-ST" pack
+            if brand_name == "Tarmac Works":
+                c1, c2 = clean_sku(p1.item_number), clean_sku(p2.item_number)
+                if (c1 + 'ST' == c2 or c2 + 'ST' == c1) and title_overlap(t1, t2) >= 0.6:
+                    return True, f"Tarmac ST pack: '{c1}' vs '{c2}'"
+
+            # INNO64 models without a SKU in the shop are keyed by their page address
+            if brand_name == "INNO64" and same_words:
+                if any(len(clean_sku(p.item_number)) > 20 and not p.item_number.startswith('IN') for p in (p1, p2)):
+                    return True, f"INNO64 page address vs code: '{t1[:30]}'"
+
+            # Shops mistype codes; the same title under another source's code is the same model
+            if same_words and len(t1.split()) >= 4 and 'retailer' in (p1.source, p2.source) and p1.source != p2.source:
+                return True, f"Retailer title: '{t1[:30]}'"
 
             return False, None
 
@@ -284,6 +364,15 @@ def deduplicate_database() -> None:
 
         with get_db_session() as session:
             for brand_name, model_cls in BRAND_MODELS.items():
+                if brand_name == "Trends Hobby":
+                    continue  # mirrors a curated list, see crawler/brand_trendshobby.py
+
+                for p in session.query(model_cls).all():
+                    if is_not_a_model(p, brand_name):
+                        logger.info(f"Removing non-model row from {brand_name}: {p.item_number} ({p.product_name!r})")
+                        session.delete(p)
+                session.flush()
+
                 products = session.query(model_cls).all()
                 if not products:
                     continue
@@ -306,6 +395,7 @@ def deduplicate_database() -> None:
                 by_img = defaultdict(list)
                 by_title = defaultdict(list)
                 by_mgt_base = defaultdict(list)
+                by_canonical = defaultdict(list)
 
                 for p in products:
                     bs = base_sku(p.item_number)
@@ -315,9 +405,15 @@ def deduplicate_database() -> None:
                     if img:
                         by_img[img].append(p.item_number)
                     t = normalize_title(p.product_name)
-                    if len(t) >= 12:
-                        by_title[t].append(p.item_number)
+                    if len(t) >= 6:
+                        by_title[' '.join(sorted(set(t.split())))].append(p.item_number)
+                    if brand_name == "Tarmac Works":
+                        by_canonical[re.sub(r'ST$', '', clean_sku(p.item_number))].append(p.item_number)
                     if brand_name == "MINI GT":
+                        by_canonical[canonical_code(p.item_number)].append(p.item_number)
+                        qube = re.match(r'QZ(\d{3})$|(\d{3})QZ', clean_sku(p.item_number))
+                        if qube:
+                            by_canonical['QUBE' + (qube.group(1) or qube.group(2))].append(p.item_number)
                         m = re.match(r"^([A-Z0-9]+?)[\s-]*([RL])$", p.item_number.strip().upper())
                         if m and m.group(1) and m.group(1)[-1].isdigit():
                             by_mgt_base[m.group(1)].append(p.item_number)
@@ -335,27 +431,23 @@ def deduplicate_database() -> None:
                     for i in range(len(lst)):
                         for j in range(i+1, len(lst)): candidates.add((lst[i], lst[j]))
 
+                for lst in by_canonical.values():
+                    for i in range(len(lst)):
+                        for j in range(i+1, len(lst)): candidates.add((lst[i], lst[j]))
+
                 for itm1, itm2 in candidates:
                     p1, p2 = prod_map[itm1], prod_map[itm2]
                     is_dup, reason = check_duplicate(p1, p2, brand_name)
                     if is_dup:
+                        logger.info(f"Merging {brand_name} {itm1} + {itm2}: {reason}")
                         union(itm1, itm2)
 
                 EXPLICIT_MERGES = {
-                    "Trends Hobby": [
-                        ('TH-241084', 'TH-241084F'),
-                        ('TH-A011002', 'TH-241084C'),
-                        ('TH-A012013', 'TH-241082A'),
-                        ('TH-PORSCHE911GT3RBLACKA', 'TH-A018007'),
-                        ('TH-PORSCHE911GT1LM1998H', 'TH-241085B'),
-                        ('TH-PORSCHE911GT3RBATHUR', 'TH-241084G'),
-                        ('TH-B008028', 'TH-241083C'),
-                        ('TH-PORSCHECAYENNETURBOG', 'TH-241090C'),
-                        ('TH-MCLARENSENNAGTRCHAME', 'TH-A009008'),
-                        ('TH-LAMBORGHINIHURACAN', 'TH-241083D'),
-                        ('TH-164PORSCHE911GT3RPUR', 'TH-241084L'),
-                        ('TH-164LAMBORGHINIHURACA', 'TH-241083F'),
-                    ]
+                    "MINI GT": [('MGT00000', 'QZ000')],  # Qube Cars article 000 once read as an MGT number
+                    "INNO64": [
+                        ('IN62R32JPPC', 'IN64R32JPPC'),  # typo in the shop
+                        ('IN64350ZTSTTSTOS1', 'IN64350ZTSTTSTOS'),
+                    ],
                 }
                 if brand_name in EXPLICIT_MERGES:
                     for s1, s2 in EXPLICIT_MERGES[brand_name]:
@@ -370,29 +462,13 @@ def deduplicate_database() -> None:
                 dup_clusters = {k: v for k, v in clusters.items() if len(v) > 1}
                 brand_deleted = 0
 
-                TITLE_FIXES = {
-                    'TH-241084F': 'Porsche 911 GT3 R DTM 2025 #91 - Yellow',
-                    'TH-241084C': 'Porsche 911 GT3 R DTM 2024 #91 - Yellow',
-                    'TH-241082A': 'Lamborghini Temerario - Matte Blue',
-                    'TH-A018007': 'Porsche 911 GT3 R APA XPO 2025 Limited Edition - Black',
-                    'TH-241085B': 'Porsche 911 GT1 LM 1998 (Hong Kong Toy Car Salon 2025)',
-                    'TH-241084G': 'Porsche 911 GT3 R #911 Bathurst 12 Hour 2026 (GT Show China)',
-                    'TH-241083C': 'Lamborghini Huracan GT3 EVO2 #6 SSR LetsCall DTM 2023 (TMCS 2026 Exclusive)',
-                    'TH-PORSCHECAYENNETURBOG': 'Porsche Cayenne Turbo GT Weissach - Blue (TMCS Singapore 2025)',
-                    'TH-241090C': 'Porsche Cayenne Turbo GT Weissach - Blue (TMCS Singapore 2025)',
-                    'TH-A009008': 'McLaren Senna GTR Chameleon Purple (HEC 2025 Exclusive)',
-                    'TH-241083D': 'Lamborghini Huracan GT3 EVO2 #63 Absolute Racing Ultraman - China GT 2026',
-                    'TH-241084L': 'Porsche 911 GT3 R Pure Rxcing #92 - Le Mans 24H 2024 LMGT3 - White',
-                    'TH-241083F': 'Lamborghini Huracan GT3 EVO2 GRT #63 DTM 2025 - Black / Gold',
-                    'TH-C002018': 'Lamborghini Urus Performante & Temerario tokidoki 2-Car Set (HKTS 2026)',
-                    'TH-241094A': 'Lamborghini Urus Performante x Jean-Michel Basquiat - White Livery',
-                    'TH-241085E': 'Porsche 911 GT1 1998 - Silver',
-                }
-
                 for root, group_list in dup_clusters.items():
                     # Sort to find the winner
                     group_list.sort(key=lambda p: (
+                        0 if p.source == "retailer" else 1,
                         sku_quality_score(p.item_number, brand_name),
+                        # MINI GT's own site has the authoritative name and photos
+                        1 if brand_name == "MINI GT" and p.source == "official" else 0,
                         1 if p.release_year else 0,
                         len(p.image_list),
                         -prio_map.get((p.source or "").lower(), 9),
@@ -408,6 +484,14 @@ def deduplicate_database() -> None:
                         if yr_rec:
                             winner.release_year = yr_rec.release_year
                             winner.release_year_confidence = yr_rec.release_year_confidence
+
+                    # A re-listed model is only new if every duplicate of it is new
+                    attrs = json.loads(winner.attributes) if winner.attributes else {}
+                    if "date_added" in attrs and any(
+                        "date_added" not in (l.attributes or "") for l in losers
+                    ):
+                        del attrs["date_added"]
+                        winner.attributes = json.dumps(attrs, ensure_ascii=False)
 
                     # 2. Merge images (combine unique images)
                     winner_imgs = list(winner.image_list)
@@ -438,16 +522,17 @@ def deduplicate_database() -> None:
 
                 # Clean up titles, typos, and (Copy) across all products of this brand
                 for p in products:
-                    if p.item_number in TITLE_FIXES:
-                        p.product_name = TITLE_FIXES[p.item_number]
-                    elif p.product_name:
-                        new_name = p.product_name
+                    if p.product_name:
+                        new_name = re.sub(r'\s+', ' ', p.product_name)
+                        new_name = re.sub(r'^KH[C\u0421]\d{4}\s+', '', new_name)  # code repeated in the name
+                        new_name = new_name.replace('[[', '').replace(']]', '').strip(' -–')
+                        # A misprint on the official site: every other source says MGT00108
+                        if p.item_number == 'MGT000108R':
+                            p.item_number = 'MGT00108'
                         new_name = re.sub(r'\s*\(Copy\)\s*', '', new_name, flags=re.IGNORECASE)
                         new_name = re.sub(r'\bSliver\b', 'Silver', new_name, flags=re.IGNORECASE)
                         new_name = re.sub(r'\bHurancan\b', 'Huracan', new_name, flags=re.IGNORECASE)
                         new_name = re.sub(r'\bWeissech\b', 'Weissach', new_name, flags=re.IGNORECASE)
-                        if p.item_number == 'TH-C002018' or new_name.strip() == 'Car Set':
-                            new_name = 'Lamborghini Urus Performante & Temerario tokidoki 2-Car Set (HKTS 2026)'
                         p.product_name = new_name.strip()
 
                 total_deleted += brand_deleted
@@ -458,6 +543,19 @@ def deduplicate_database() -> None:
         logger.info(f"Database deduplication complete. Total records removed across all brands: {total_deleted}")
     except Exception as e:
         logger.error(f"Error during database deduplication: {e}")
+
+
+def write_catalog(path: str, data: list) -> None:
+    """
+    Writes one product per line: small to download, still readable in git diffs.
+    Refuses to replace a published catalog with an empty one.
+    """
+    if not data and os.path.exists(path) and os.path.getsize(path) > 10:
+        logger.error(f"No products for {os.path.basename(path)}; keeping the existing file.")
+        return
+    lines = ",\n".join(json.dumps(d, ensure_ascii=False, separators=(",", ":")) for d in data)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"[\n{lines}\n]\n" if data else "[]\n")
 
 
 def sync_to_json() -> None:
@@ -496,30 +594,7 @@ def sync_to_json() -> None:
                 d = p.to_dict()
                 m_primary, m_list = get_manufacturers(p.product_name, p.brand, p.series or "Regular")
                 d["manufacturer"] = m_primary
-                year_val = p.release_year
-                if not year_val:
-                    for img in (p.images or []):
-                        m_img = re.search(r'/uploads/(\d{4})/', img)
-                        if m_img:
-                            year_val = int(m_img.group(1))
-                            break
-                    if not year_val and p.item_number:
-                        m_pr = re.match(r'^PR640*(\d+)$', p.item_number)
-                        if m_pr:
-                            num = int(m_pr.group(1))
-                            if num <= 79:
-                                year_val = 2023
-                            elif num <= 220:
-                                year_val = 2024
-                            elif num <= 380:
-                                year_val = 2025
-                            elif num <= 520:
-                                year_val = 2026
-                            else:
-                                year_val = 2027
-                if year_val:
-                    d["release_year"] = year_val
-                d["year"] = str(year_val) if year_val else None
+                d["year"] = str(p.release_year) if p.release_year else None
                 d = classify_product(d, p.toy_brand)
                 poprace_data.append(d)
 
@@ -615,21 +690,16 @@ def sync_to_json() -> None:
         inno64_path = os.path.join(DB_DIR, "products_inno64.json")
         trendshobby_path = os.path.join(DB_DIR, "products_trendshobby.json")
         
-        with open(minigt_path, "w", encoding="utf-8") as f:
-            json.dump(minigt_data, f, indent=2, ensure_ascii=False)
-        with open(poprace_path, "w", encoding="utf-8") as f:
-            json.dump(poprace_data, f, indent=2, ensure_ascii=False)
-        with open(tarmacworks_path, "w", encoding="utf-8") as f:
-            json.dump(tarmacworks_data, f, indent=2, ensure_ascii=False)
-        with open(inno64_path, "w", encoding="utf-8") as f:
-            json.dump(inno64_data, f, indent=2, ensure_ascii=False)
-        with open(trendshobby_path, "w", encoding="utf-8") as f:
-            json.dump(trendshobby_data, f, indent=2, ensure_ascii=False)
-            
-        # Compatibility backup
-        with open(JSON_PATH, "w", encoding="utf-8") as f:
-            json.dump(minigt_data, f, indent=2, ensure_ascii=False)
-            
+        for path, data in (
+            (minigt_path, minigt_data),
+            (poprace_path, poprace_data),
+            (tarmacworks_path, tarmacworks_data),
+            (inno64_path, inno64_data),
+            (trendshobby_path, trendshobby_data),
+            (JSON_PATH, minigt_data),  # Compatibility backup
+        ):
+            write_catalog(path, data)
+
         logger.info(
             f"Synchronized brand JSONs: MINI GT ({len(minigt_data)}), "
             f"Pop Race ({len(poprace_data)}), "
@@ -805,10 +875,10 @@ def clear_brand_data(toy_brand: str) -> None:
                     state = json.load(f)
                 patterns = {
                     "MINI GT": ["minigt.tsm-models.com", "myminigt.com", "minigt.fandom.com"],
-                    "Pop Race": ["pop-race.fandom.com", "diecastsociety.com", "my64.com.my/usr/product.aspx?pgid=4&grpid=28"],
+                    "Pop Race": ["pop-race.fandom.com", "diecastsociety.com"],
                     "Tarmac Works": ["tarmacworks.fandom.com", "tarmacworks.com"],
-                    "INNO64": ["my64.com.my/usr/product.aspx?pgid=4&grpid=26"],
-                    "Trends Hobby": ["treasuredmodels.com"]
+                    "INNO64": ["inno-models.com", "inno64.fandom.com"],
+                    "Trends Hobby": ["p-osteen.github.io/trends-hobby"]
                 }
                 brand_pats = patterns.get(toy_brand, [])
                 crawled = state.get("crawled_urls", [])
@@ -825,7 +895,9 @@ def clear_brand_data(toy_brand: str) -> None:
             except Exception as e:
                 logger.error(f"Failed to clear crawler state for {toy_brand}: {e}")
         
-        # Regenerate JSON files
+        # Regenerate JSON files (sync never empties a catalog on its own)
+        with open(brand_json_path(toy_brand), "w", encoding="utf-8") as f:
+            f.write("[]\n")
         sync_to_json()
         print(f"[SUCCESS] JSON catalog for {toy_brand} regenerated.")
     except Exception as e:

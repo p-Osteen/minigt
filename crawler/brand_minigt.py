@@ -6,11 +6,23 @@ import urllib.parse
 from typing import List, Dict, Set, Optional
 from bs4 import BeautifulSoup
 
-from crawler.utils import clean_fandom_image_url, get_row_product_images
+from crawler.retailers import parse_retailer_page, retailer_tasks
+from crawler.utils import cell_text, clean_fandom_image_url, expand_table, get_row_product_images
+
+from database.classify import get_manufacturers
 
 logger = logging.getLogger("crawler")
 
 class MiniGTBrandHandler:
+    # "Other Collections" in the wiki's navigation menu
+    COLLECTION_PAGES = {
+        "Bentley_Shop_Exclusives": "Bentley Shop",
+        "LB_Works_Exclusives": "LB★Store",
+        "Mijo_Exclusives": "Mijo Exclusives",
+        'Toys"R"Us_Japan_Exclusives': 'Toys"R"Us Japan',
+        "Limited_Models": "Limited Models",
+    }
+
     def __init__(self, crawler):
         self.crawler = crawler
 
@@ -105,6 +117,24 @@ class MiniGTBrandHandler:
                 fandom_pages = list(links)
             except Exception as e:
                 logger.error(f"Failed to parse Fandom Wiki API: {e}")
+        # Year and collection pages the main page does not link to
+        apcontinue = ""
+        while True:
+            res = self.crawler.fetch_url(
+                "https://minigt.fandom.com/api.php?action=query&list=allpages&aplimit=500&format=json"
+                + (f"&apcontinue={urllib.parse.quote(apcontinue)}" if apcontinue else ""),
+                use_cache=False,
+            )
+            if not res:
+                break
+            data = json.loads(res)
+            for p in data.get("query", {}).get("allpages", []):
+                page = p["title"].replace(" ", "_")
+                if re.search(r"_(Models|Exclusives|Collection|Sets|Series)$", page) and page not in fandom_pages:
+                    fandom_pages.append(page)
+            apcontinue = data.get("continue", {}).get("apcontinue", "")
+            if not apcontinue:
+                break
         self.crawler.crawler_state["discovered_sources"]["fandom_pages"] = fandom_pages
         for page in fandom_pages:
             api_url = (
@@ -116,7 +146,7 @@ class MiniGTBrandHandler:
         # 3. Discover MyMiniGT sitemaps
         myminigt_urls = []
         logger.info("Discovering MyMiniGT catalog items from sitemap...")
-        sitemap_html = self.crawler.fetch_url("https://myminigt.com/sitemap.xml", use_cache=True)
+        sitemap_html = self.crawler.fetch_url("https://myminigt.com/sitemap.xml", use_cache=False)
         if sitemap_html:
             soup = BeautifulSoup(sitemap_html, "lxml-xml")
             for loc in soup.find_all("loc"):
@@ -129,7 +159,11 @@ class MiniGTBrandHandler:
             if url not in crawled:
                 pending.append({"source": "myminigt", "url": url, "meta": {}})
 
-        return pending
+        return pending + retailer_tasks("MINI GT")
+
+    @staticmethod
+    def _detect_car_brand(text: str) -> str:
+        return get_manufacturers(text, "", "")[0] or "MINI GT"
 
     def parse_task(self, html_or_json: str, task: Dict) -> Optional[List[Dict]]:
         source = task["source"]
@@ -142,6 +176,8 @@ class MiniGTBrandHandler:
             self._parse_official_detail(html_or_json, meta["brand_page_name"])
         elif source == "fandom":
             self._parse_fandom_page(html_or_json, meta["page_name"])
+        elif source == "retailer":
+            return parse_retailer_page(self.crawler, html_or_json, task, "MINI GT", self._detect_car_brand)
         elif source == "myminigt":
             self._parse_myminigt_detail(html_or_json, url)
         return None
@@ -303,7 +339,18 @@ class MiniGTBrandHandler:
             return
 
         parsed_codes = set()
-        status = "Cancelled" if page_name == "Cancelled_Models" else None
+        # The wiki reuses a cancelled model's code for its replacement, so this page
+        # would put the cancelled name on a model that was released.
+        if page_name == "Cancelled_Models":
+            return
+        status = None
+        page_brand = self._detect_car_brand(page_name.replace("_", " "))
+        if page_name.startswith("KAIDO"):
+            page_brand = "KAIDOHOUSE x MINI GT"
+        elif page_brand == "MINI GT":
+            page_brand = None  # year, collection or info page
+        collection = self.COLLECTION_PAGES.get(page_name)
+        attributes = {"collection": collection} if collection else None
         release_year = None
         release_year_confidence = None
         ym = re.search(r"\b(20\d{2})\b", page_name)
@@ -313,8 +360,11 @@ class MiniGTBrandHandler:
 
         # 1. Parse tables
         for table in soup.find_all("table"):
-            headers = [th.get_text(strip=True).lower() for th in table.find_all("th")]
-            code_idx = name_idx = brand_idx = photo_idx = -1
+            rows = expand_table(table)
+            if not rows:
+                continue
+            headers = [cell_text(rows[0], i).lower() for i in range(len(rows[0]))]
+            code_idx = name_idx = brand_idx = photo_idx = year_idx = -1
 
             for idx, h in enumerate(headers):
                 if "model #" in h:
@@ -329,33 +379,36 @@ class MiniGTBrandHandler:
                     brand_idx = idx
                 elif any(k in h for k in ("photo", "image", "pic")):
                     photo_idx = idx
+                elif h in ("year", "release"):
+                    year_idx = idx
 
             if code_idx == -1 or name_idx == -1:
                 continue
 
-            for row in table.find_all("tr")[1:]:
-                cells = row.find_all(["td", "th"])
-                if len(cells) <= max(code_idx, name_idx):
-                    continue
+            for cells in rows[1:]:
+                item_number = cell_text(cells, code_idx)
+                product_name = cell_text(cells, name_idx)
 
-                item_number = cells[code_idx].get_text(strip=True)
-                product_name = cells[name_idx].get_text(strip=True)
-
-                if not item_number or not product_name or item_number.strip() == "-":
+                if not re.search(r"\d", item_number) or not product_name:
                     continue
+                # "MGT00005 LB MC28-BG": the part after the code is the LB Store's own number
+                item_number = item_number.split(" ")[0]
+
+                row_year, row_confidence = release_year, release_year_confidence
+                ym = re.search(r"20\d{2}", cell_text(cells, year_idx))
+                if ym:
+                    row_year, row_confidence = int(ym.group()), "confirmed"
 
                 brand = "MINI GT"
                 if brand_idx != -1 and brand_idx < len(cells):
-                    brand = cells[brand_idx].get_text(strip=True) or "MINI GT"
-                elif page_name not in {
-                    "2018_Models", "2019_Models", "2020_Models",
-                    "2021_Models", "2022_Models", "2023_Models", "Full_Collection",
-                }:
-                    brand = page_name.replace("_", " ")
+                    brand = cell_text(cells, brand_idx) or "MINI GT"
+                if brand == "MINI GT":
+                    brand = page_brand or self._detect_car_brand(product_name)
 
-                img_urls = get_row_product_images(row)
-                if not img_urls and photo_idx != -1 and photo_idx < len(cells):
-                    img_tag = cells[photo_idx].find("img")
+                photo = cells[photo_idx] if 0 <= photo_idx < len(cells) else None
+                img_urls = get_row_product_images(photo) if photo else []
+                if not img_urls and photo:
+                    img_tag = photo.find("img")
                     if img_tag:
                         img_url = img_tag.get("data-src") or img_tag.get("src", "")
                         if img_url and "data:image" not in img_url:
@@ -367,8 +420,8 @@ class MiniGTBrandHandler:
 
                 self.crawler._save_or_merge_product(
                     item_number, product_name, brand, "1:64", "Regular", img_urls,
-                    source="fandom", release_year=release_year,
-                    release_year_confidence=release_year_confidence, status=status
+                    source="fandom", release_year=row_year,
+                    release_year_confidence=row_confidence, status=status, attributes=attributes
                 )
 
         # 2. Parse plain list items <li> and paragraphs <p>
@@ -399,12 +452,7 @@ class MiniGTBrandHandler:
                                 img_url = clean_fandom_image_url(img_url)
                                 img_urls.append(img_url)
                         
-                        brand = "MINI GT"
-                        if page_name not in {
-                            "2018_Models", "2019_Models", "2020_Models",
-                            "2021_Models", "2022_Models", "2023_Models", "Full_Collection",
-                        }:
-                            brand = page_name.replace("_", " ")
+                        brand = page_brand or self._detect_car_brand(name_candidate)
 
                         self.crawler._save_or_merge_product(
                             code_candidate, name_candidate, brand, "1:64", "Regular", img_urls,
@@ -433,7 +481,8 @@ class MiniGTBrandHandler:
             if not product_node:
                 return
 
-            product_name = product_node.get("name", "").strip()
+            # MyMiniGT types the C of Kaido custom codes (KHC0027) as a Cyrillic letter
+            product_name = re.sub("^KH\u0421", "KHC", product_node.get("name", "").strip())
             sku = product_node.get("sku", "").strip()
 
             if not sku:
@@ -443,9 +492,13 @@ class MiniGTBrandHandler:
             item_number = ""
             if code_match:
                 matched_code = code_match.group(1).upper()
-                if any(matched_code.startswith(pfx) for pfx in ["KHMG", "KH", "MGT", "DM", "DBW", "BL", "S", "XX"]):
+                if re.search(r"\d", matched_code) and any(matched_code.startswith(pfx) for pfx in ["KHMG", "KH", "MGT", "DM", "DBW", "BL", "S", "XX"]):
                     item_number = matched_code
                     product_name = product_name[code_match.end():].strip().lstrip("-").strip()
+
+            # MyMiniGT's three-digit articles with a leading zero (027) are Qube Cars numbers
+            if not item_number and re.fullmatch(r"0\d\d", sku):
+                item_number = f"QZ{sku}"
 
             if not item_number:
                 item_number = f"MGT{sku.zfill(5)}" if sku.isdigit() else sku

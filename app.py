@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import threading
@@ -7,7 +8,8 @@ from http.server import SimpleHTTPRequestHandler
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from database.db_manager import init_db, clear_all_data, clear_brand_data
+from database.db_manager import init_db, clear_all_data, clear_brand_data, brand_json_path
+from database.models import BRAND_MODELS
 from crawler.crawler import MINI_GTCrawler
 
 PORT = 8000
@@ -207,7 +209,38 @@ def main_menu():
             print("\n[ERROR] Invalid option.")
 
 
+def update_catalog() -> int:
+    """
+    Unattended refresh of all brands (python app.py --update), used by the scheduled
+    GitHub workflow. Returns an exit code; non-zero means the result must not be published.
+    """
+    def count_models():
+        counts = {}
+        for toy_brand in BRAND_MODELS:
+            with open(brand_json_path(toy_brand), encoding="utf-8") as f:
+                counts[toy_brand] = len(json.load(f))
+        return counts
+
+    before = count_models()
+    init_db()
+    crawler = MINI_GTCrawler()
+    crawler.run_discovery()
+    crawler.run_crawler()
+    after = count_models()
+
+    failed = False
+    for toy_brand, count in after.items():
+        print(f"{toy_brand}: {before[toy_brand]} -> {count}")
+        # Models are only ever added or merged, so a real drop means something broke
+        if count < before[toy_brand] * 0.95:
+            print(f"[ERROR] {toy_brand} lost more than 5% of its models.")
+            failed = True
+    return 1 if failed else 0
+
+
 if __name__ == "__main__":
+    if "--update" in sys.argv:
+        sys.exit(update_catalog())
     try:
         main_menu()
     except KeyboardInterrupt:

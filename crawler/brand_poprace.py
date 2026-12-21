@@ -6,12 +6,14 @@ import urllib.parse
 from typing import List, Dict, Set, Optional
 from bs4 import BeautifulSoup
 
+from crawler.retailers import parse_retailer_page, retailer_tasks
 from crawler.utils import (
+    cell_text,
+    expand_table,
+    tidy_capitals,
     clean_fandom_image_url,
     clean_diecastsociety_image_url,
-    get_row_product_images,
-    parse_my64_list,
-    parse_my64_detail
+    get_row_product_images
 )
 
 logger = logging.getLogger("crawler")
@@ -30,7 +32,7 @@ class PopRaceBrandHandler:
     Navigation (series_group/series/sub_series per page) is parsed once from
     the POP_RACE_Wiki.html nav dropdowns and cached in _page_meta_map, then
     looked up for every discovered page. This is the single source of truth
-    for classification — discovery from allpages/DiecastSociety/my64 never
+    for classification — discovery from allpages/DiecastSociety never
     overrides it, only fills in pages the nav doesn't mention.
     """
 
@@ -161,10 +163,35 @@ class PopRaceBrandHandler:
             except Exception as e:
                 logger.error(f"Failed to read local Pop Race nav HTML: {e}")
 
-        logger.info("Fetching Pop Race nav from live Fandom wiki...")
-        html = self.crawler.fetch_url("https://pop-race.fandom.com/wiki/POP_RACE_Wiki", use_cache=True)
-        if html:
-            self._load_nav_from_html(html)
+        # /wiki/ pages answer scripts with a bot check, but the API serves the same menu
+        logger.info("Fetching Pop Race nav from the wiki API...")
+        res = self.crawler.fetch_url(
+            "https://pop-race.fandom.com/api.php?action=query&prop=revisions&rvprop=content"
+            "&titles=MediaWiki:Wiki-navigation&format=json", use_cache=False
+        )
+        if res:
+            page = next(iter(json.loads(res)["query"]["pages"].values()))
+            self._load_nav_from_wikitext(page["revisions"][0]["*"])
+
+    def _load_nav_from_wikitext(self, wikitext: str) -> None:
+        """
+        The menu is a nested list: Collection > page, By Make > group > make > model,
+        By Year / Manufacturer > By Year > page.
+        """
+        path: List[str] = []
+        for line in wikitext.splitlines():
+            m = re.match(r"(\*+)\s*(?:\[\[)?([^\]|]+)", line)
+            if not m:
+                continue
+            depth, label = len(m.group(1)), m.group(2).strip()
+            path = path[:depth - 1] + [label]
+            if depth == 2 and path[0] == "Collection":
+                self._register(label, "Collection", label)
+            elif depth >= 3 and path[0] == "By Make":
+                self._register(label, "By Make", path[1], path[2])
+            elif depth == 3 and path[1] == "By Year":
+                self._register(label, "By Year", label)
+        logger.info(f"Pop Race: loaded {len(self._page_meta_map)} page->meta mappings from the wiki menu.")
 
     def _get_meta_for_page(self, page_name: str) -> Dict:
         key = page_name.replace(" ", "_")
@@ -273,27 +300,7 @@ class PopRaceBrandHandler:
             "meta": {"page": 1}
         })
 
-        # 4. Local my64 reference HTML
-        local_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "reference_htmls", "4.Model Cars Online Malaysia __ POP RACE.html"
-        )
-        if os.path.exists(local_path):
-            try:
-                with open(local_path, "r", encoding="utf-8") as f:
-                    local_html = f.read()
-                pending.extend(parse_my64_list(self.crawler, local_html, "28", "Pop Race"))
-            except Exception as e:
-                logger.error(f"Failed to parse local Pop Race my64 HTML: {e}")
-
-        # 5. Live my64 Pop Race list
-        pending.append({
-            "source": "my64_list",
-            "url": "https://www.my64.com.my/usr/product.aspx?pgid=4&grpid=28&lang=en&pg=1",
-            "meta": {"toy_brand": "Pop Race", "grp_id": "28", "page": 1}
-        })
-
-        return pending
+        return pending + retailer_tasks("Pop Race")
 
     # ------------------------------------------------------------------
     # Parsing
@@ -303,14 +310,12 @@ class PopRaceBrandHandler:
         meta = task["meta"]
         if source == "fandom_list":
             return self._parse_fandom_list(html_or_json, meta)
+        elif source == "retailer":
+            return parse_retailer_page(self.crawler, html_or_json, task, "Pop Race", self._detect_car_brand)
         elif source == "diecastsociety_search":
             return self._parse_diecastsociety_search(html_or_json, meta)
         elif source == "diecastsociety_post":
             self._parse_diecastsociety_post(html_or_json, task["url"])
-        elif source == "my64_list":
-            return parse_my64_list(self.crawler, html_or_json, meta["grp_id"], meta["toy_brand"])
-        elif source == "my64_detail":
-            parse_my64_detail(self.crawler, html_or_json, task["url"], meta["toy_brand"], meta["grp_id"])
         return None
 
     def _parse_fandom_list(self, html_or_json: str, meta: Dict) -> Optional[List[Dict]]:
@@ -363,16 +368,15 @@ class PopRaceBrandHandler:
         sub_series   = page_meta.get("sub_series")   or meta.get("sub_series")
 
         for table in soup.find_all("table"):
-            all_rows = table.find_all("tr")
+            all_rows = expand_table(table)
             if not all_rows:
                 continue
             header_row = all_rows[0]
             data_rows  = all_rows[1:]
 
-            header_cells = header_row.find_all(["th", "td"], recursive=False)
-            headers = [c.get_text(strip=True).lower() for c in header_cells]
+            headers = [cell_text(header_row, i).lower() for i in range(len(header_row))]
 
-            code_idx = name_idx = make_idx = release_idx = photo_idx = -1
+            code_idx = name_idx = desc_idx = make_idx = release_idx = photo_idx = maker_idx = -1
             for idx, h in enumerate(headers):
                 if "model #" in h or h in ("model#", "#"):
                     code_idx = idx
@@ -382,45 +386,52 @@ class PopRaceBrandHandler:
                     name_idx = idx
                 elif any(k in h for k in ("name", "model")) and name_idx == -1:
                     name_idx = idx
+                elif "description" in h:
+                    desc_idx = idx
                 elif h == "make":
                     make_idx = idx
                 elif "release" in h:
                     release_idx = idx
-                elif any(k in h for k in ("photo", "image", "pic")):
+                elif h == "manufacturer":
+                    maker_idx = idx
+                elif h == "year":
+                    release_idx = idx
+                elif h == "regular" or any(k in h for k in ("photo", "image", "pic")):
                     photo_idx = idx
 
             if code_idx == -1 or name_idx == -1:
                 continue
 
-            for row in data_rows:
-                cells = row.find_all(["td", "th"])
-                if len(cells) <= max(code_idx, name_idx):
+            for cells in data_rows:
+                item_number  = cell_text(cells, code_idx)
+                product_name = cell_text(cells, name_idx)
+
+                if not re.search(r"\d", item_number) or not product_name:
                     continue
 
-                item_number  = cells[code_idx].get_text(strip=True)
-                product_name = cells[name_idx].get_text(strip=True)
-
-                if not item_number or not product_name or item_number.strip() in ("-", ""):
-                    continue
+                # The colour is often only in the description column
+                description = cell_text(cells, desc_idx)
+                if description and len(description) <= 40 and description.lower() not in product_name.lower():
+                    product_name = f"{product_name} - {description}"
 
                 row_make = None
-                if make_idx != -1 and make_idx < len(cells):
-                    row_make = cells[make_idx].get_text(strip=True) or None
+                if make_idx != -1 and make_idx < len(cells) and cells[make_idx]:
+                    row_make = next(iter(cells[make_idx].stripped_strings), None)  # "Pandem", then "Nissan"
 
                 # Detect real car brand
                 car_brand = row_make or self._detect_car_brand(product_name)
 
                 # Fix geographic series
-                clean_series = series
-                if clean_series in ("Japanese", "American", "European", "German", "British", "Italian", "Special Edition"):
-                    clean_series = "Regular Collection"
+                # Only the collection pages say which collection a model belongs to;
+                # make and year pages list the same models again.
+                clean_series = series if series_group == "Collection" else "Regular Collection"
 
                 eff_sub_series = sub_series or row_make or car_brand
 
                 release_year = None
                 release_year_confidence = None
                 if release_idx != -1 and release_idx < len(cells):
-                    release_val = cells[release_idx].get_text(strip=True)
+                    release_val = cell_text(cells, release_idx)
                     # Notice (20\d{2}) without \b handles e.g. "September2025"
                     ym = re.search(r"(20\d{2})", release_val)
                     if ym:
@@ -443,9 +454,10 @@ class PopRaceBrandHandler:
                             release_year = y
                             release_year_confidence = "inferred"
 
-                img_urls = get_row_product_images(row)
-                if not img_urls and photo_idx != -1 and photo_idx < len(cells):
-                    img_tag = cells[photo_idx].find("img")
+                photo = cells[photo_idx] if 0 <= photo_idx < len(cells) else None
+                img_urls = get_row_product_images(photo) if photo else []
+                if not img_urls and photo:
+                    img_tag = photo.find("img")
                     if img_tag:
                         img_url = img_tag.get("data-src") or img_tag.get("src", "")
                         if img_url and "data:image" not in img_url:
@@ -456,6 +468,10 @@ class PopRaceBrandHandler:
                     attributes["series_group"] = series_group
                 if row_make:
                     attributes["make"] = row_make
+                # The model company that produced it for Pop Race ("By Manufacturer" menu)
+                made_by = cell_text(cells, maker_idx)
+                if made_by:
+                    attributes["made_by"] = {"xcartoys": "Xcartoys"}.get(made_by.lower(), made_by)
 
                 self.crawler._save_or_merge_product(
                     item_number=item_number,
@@ -487,6 +503,8 @@ class PopRaceBrandHandler:
             if re.search(r"\b" + re.escape(cb) + r"\b", text, re.I):
                 return "Mercedes-Benz" if cb == "Mercedes" else cb
         tl = text.lower()
+        if re.search(r"\brwb\b", tl):
+            return "RWB"
         if any(k in tl for k in ["skyline", "silvia", "gt-r", "180sx", "stagea", "gtr", "hakosuka"]):
             return "Nissan"
         if any(k in tl for k in ["supra", "celica", "ae86", "gr86", "gt86", "yaris", "corolla", "altezza"]):
@@ -550,8 +568,11 @@ class PopRaceBrandHandler:
 
             name_candidate = re.sub(r"\b" + re.escape(code) + r"\b", "", line, flags=re.I).strip(" :-–—")
             name_candidate = re.sub(r"\s{2,}", " ", name_candidate).strip()
-            if not name_candidate or len(name_candidate) < 3:
+            # Skip headings such as "Product# PR640196 / PR640609" that only list codes
+            if len(name_candidate) < 3 or len(codes) > 1 or "product#" in name_candidate.lower():
                 continue
+            if name_candidate.isupper():
+                name_candidate = tidy_capitals(name_candidate)
 
             img_urls = []
             slug = re.sub(r"[^a-z0-9]", "-", name_candidate.lower())
@@ -570,7 +591,7 @@ class PopRaceBrandHandler:
             self.crawler._save_or_merge_product(
                 item_number=code,
                 product_name=name_candidate,
-                brand="Pop Race",
+                brand=self._detect_car_brand(name_candidate),
                 scale="1:64",
                 series="Regular Collection",
                 img_urls=img_urls,

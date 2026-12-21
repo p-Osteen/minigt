@@ -13,6 +13,20 @@ A professional-grade, concurrent Python-based cataloging system designed to craw
    * Excludes accessories, container boxes, and figurines (purging A-prefix item codes).
    * Fully supports scrape resumption via state tracking in `cache/crawler_state.json`.
 
+   * Listing pages, sitemaps and wiki tables are always fetched live, because that is where new releases appear. Only single-product pages come from the cache (refreshed after 30 days).
+
+   Sources per brand, best first:
+
+   | Brand | Sources |
+   | --- | --- |
+   | MINI GT / Kaido House | Official site, MyMiniGT, Fandom wiki, retailers, kaidohouse.com |
+   | Pop Race | Fandom wiki, DiecastSociety, retailers |
+   | Tarmac Works | Official shop, Fandom wiki, retailers |
+   | INNO64 | Official shop (WooCommerce Store API), Fandom wiki, retailers |
+   | Trends Hobby | [Trends Hobby Wiki](https://p-osteen.github.io/trends-hobby/) only, mirrored as-is |
+
+   Retailers (Treasured Models, Downskale, Mobile Garage HK; see `crawler/retailers.py`) only add models that carry the manufacturer's code and never overwrite better sources. Fandom's `/wiki/` pages answer scripts with a bot check, so everything is read through `api.php`.
+
 2. **Automated Duplicate Resolution (Cross-Source Merge)**:
    * Strips trailing LHD/RHD suffix variations (e.g. standardizing `MGT00011R` and `MGT00022L` to their base numbers) to identify duplicate models.
    * Resolves duplicate entries across crawler sources, keeping exactly one record based on source priority:
@@ -30,17 +44,21 @@ A professional-grade, concurrent Python-based cataloging system designed to craw
      4. **Remaining Series**: Sorted alphabetically by prefix (e.g. `BL`, `S`, `XX`) and naturally by number.
      5. **Malformed/Abnormal Items**: Excessively long concatenated strings (e.g. `EUNOSROADSTER...`) are pushed to the very bottom of the catalog, preserving their original names.
 
-4. **Sleek Static Catalog Dashboard (`index.html`)**:
-   * Hosted for free on GitHub Pages.
-   * Displays a responsive, premium grid layout (up to 6 columns).
-   * Features virtual infinite scrolling for seamless loading of 1,900+ models.
-   * Includes instant token-matching search and dynamic brand filters.
-   * Toggleable sleek Dark/Light themes.
-   * Integrated print dialog supporting custom page generation (by brand/all models) in a clean grid layout.
+4. **Static Catalog Dashboard (`index.html`, `static/app.js`)**:
+   * Hosted for free on GitHub Pages, no build step.
+   * One tab per brand; opens on MINI GT with the newest releases first.
+   * Search ignores accents, hyphens and spaces inside codes (`gtr` finds GT-R, `t64003re` finds T64-003-RE).
+   * Filters show live counts and only offer values that still give results. The view is kept in the URL.
+   * Detail view with all photos and facts, and a print dialog for everything, the current results or a selection.
+   * Missing values are shown as "-".
+   * Pre-orders are listed first and can be filtered. A model counts as pre-order when a source says so, unless a shop already sells it normally or its release year has passed.
 
 5. **Automated Git Deployment Pipeline (`deploy.py`)**:
    * Packages the deduplicated data into `database/products.json`.
    * Stages, commits, and pushes updates to your GitHub repository, automatically triggering GitHub Pages builds.
+
+6. **Weekly Update (`.github/workflows/update-catalog.yml`)**:
+   * Runs `python app.py --update` every Monday and commits new models. Nothing is published if the tests fail or a brand shrinks by more than 5%.
 
 ---
 
@@ -54,19 +72,25 @@ TSM/
 │   └── crawler_state.json    # Saved crawler queue for pausing/resuming
 │
 ├── crawler/
-│   └── crawler.py            # Beautiful Soup concurrent parser and sync rules
+│   ├── crawler.py            # Concurrent fetching, caching and merge rules
+│   ├── brand_*.py            # Sources and page parsers, one file per brand
+│   └── retailers.py          # Shop catalogs shared by all brands
 │
 ├── database/
 │   ├── db_manager.py         # SQLite connection manager, custom sorting & deduplication
 │   ├── models.py             # SQLAlchemy schema defining the Product table
-│   ├── products.db           # Local SQLite database (gitignored)
-│   └── products.json         # Synchronized sorted JSON catalog
+│   ├── products.db           # Local SQLite database (gitignored, rebuilt from the JSON files if missing)
+│   ├── products_<brand>.json # Catalogs the website loads
+│   └── products.json         # Copy of the MINI GT catalog
+│
+├── tests/                    # Offline tests for the parsing rules (python -m pytest)
 │
 ├── logs/
 │   └── crawler.log           # Crawling activity and deduplication logging
 │
 ├── static/
-│   └── styles.css            # Dashboard themes, fonts, and grid layout styles
+│   ├── app.js                # Search, filters, cards, detail view and printing
+│   └── styles.css            # Theme and layout
 │
 ├── app.py                    # Interactive CLI Control Panel
 ├── deploy.py                 # Automated git synchronization script

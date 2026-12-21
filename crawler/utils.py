@@ -34,6 +34,52 @@ def clean_diecastsociety_image_url(url: str) -> str:
     return cleaned_url
 
 
+def expand_table(table) -> List[List]:
+    """
+    Returns a wiki table as rows of cells with rowspan/colspan resolved.
+
+    A cell spanning several rows appears only once in the HTML, so reading each
+    <tr> on its own shifts every later column of the following rows to the left.
+    Rows of tables nested inside this one are skipped.
+    """
+    grid: List[List] = []
+    carried: Dict[int, list] = {}  # column -> [cell, rows left]
+    for tr in table.find_all("tr"):
+        if tr.find_parent("table") is not table:
+            continue
+        cells = tr.find_all(["td", "th"], recursive=False)
+        row: List = []
+        while cells or any(col >= len(row) for col in carried):
+            col = len(row)
+            if col in carried:
+                cell, left = carried[col]
+                row.append(cell)
+                if left == 1:
+                    del carried[col]
+                else:
+                    carried[col][1] = left - 1
+                continue
+            if not cells:
+                row.append(None)
+                continue
+            cell = cells.pop(0)
+            rowspan = int(re.sub(r"\D", "", cell.get("rowspan", "")) or 1)
+            colspan = int(re.sub(r"\D", "", cell.get("colspan", "")) or 1)
+            for _ in range(max(colspan, 1)):
+                if rowspan > 1:
+                    carried[len(row)] = [cell, rowspan - 1]
+                row.append(cell)
+        if row:
+            grid.append(row)
+    return grid
+
+
+def cell_text(row: List, idx: int) -> str:
+    if idx < 0 or idx >= len(row) or row[idx] is None:
+        return ""
+    return re.sub(r"\s+", " ", row[idx].get_text(" ", strip=True)).strip()
+
+
 def get_row_product_images(tr) -> List[str]:
     img_urls = []
     seen = set()
@@ -90,157 +136,11 @@ def get_links_from_filters_json(filepath: str) -> List[str]:
         return []
 
 
-def parse_my64_list(crawler, html: str, grp_id: str, toy_brand: str) -> List[Dict]:
-    soup = BeautifulSoup(html, "lxml")
-    new_tasks = []
-    
-    # 1. Discover product detail pages
-    seen_ids = set()
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if "id=" in href and f"grpid={grp_id}" in href:
-            id_match = re.search(r"id=(\d+)", href)
-            if id_match:
-                prod_id = id_match.group(1)
-                if prod_id not in seen_ids:
-                    seen_ids.add(prod_id)
-                    abs_url = href
-                    if not abs_url.startswith("http"):
-                        clean_href = abs_url.lstrip("/")
-                        if clean_href.startswith("usr/"):
-                            clean_href = clean_href[4:]
-                        abs_url = f"https://www.my64.com.my/usr/{clean_href}"
-                    new_tasks.append({
-                        "source": "my64_detail",
-                        "url": abs_url,
-                        "meta": {
-                            "toy_brand": toy_brand,
-                            "grp_id": grp_id
-                        }
-                    })
-                    
-    # 2. Discover pagination
-    for a in soup.find_all("a", href=True):
-        href = a["href"]
-        if "pg=" in href and f"grpid={grp_id}" in href:
-            pg_match = re.search(r"pg=(\d+)", href)
-            if pg_match:
-                page_num = pg_match.group(1)
-                abs_url = href
-                if not abs_url.startswith("http"):
-                    clean_href = abs_url.lstrip("/")
-                    if clean_href.startswith("usr/"):
-                        clean_href = clean_href[4:]
-                    abs_url = f"https://www.my64.com.my/usr/{clean_href}"
-                new_tasks.append({
-                    "source": "my64_list",
-                    "url": abs_url,
-                    "meta": {
-                        "toy_brand": toy_brand,
-                        "grp_id": grp_id,
-                        "page": int(page_num)
-                    }
-                })
-                
-    return new_tasks
-
-
-def parse_my64_detail(crawler, html: str, url: str, toy_brand: str, grp_id: str) -> None:
-    soup = BeautifulSoup(html, "lxml")
-    
-    product_name = ""
-    title_tag = soup.find("title")
-    if title_tag:
-        title_text = title_tag.get_text(strip=True)
-        if "::" in title_text:
-            parts = title_text.split("::")
-            if len(parts) > 1:
-                product_name = parts[1].strip()
-                
-    for div in soup.find_all("div"):
-        txt = div.get_text(strip=True)
-        if "home > products" in txt.lower() and ">" in txt:
-            parts = [p.strip() for p in txt.split(">") if p.strip()]
-            if len(parts) > 2:
-                product_name = parts[-1]
-                break
-
-    if not product_name:
-        h2_tags = soup.find_all("h2")
-        for h2 in h2_tags:
-            h2_txt = h2.get_text(strip=True)
-            if h2_txt and len(h2_txt) > 10:
-                product_name = h2_txt
-                break
-
-    if not product_name:
-        return
-
-    brand = toy_brand
-    item_number = ""
-    
-    full_text = soup.get_text("\n")
-    lines = [l.strip() for l in full_text.split("\n") if l.strip()]
-    for idx, line in enumerate(lines):
-        line_lower = line.lower()
-        if "brand :" in line_lower or "brand:" in line_lower:
-            val = line.split(":")[-1].strip()
-            if not val and idx + 1 < len(lines):
-                val = lines[idx+1].strip()
-            if val:
-                brand = val
-        elif "item code" in line_lower:
-            val = line.split(":")[-1].strip()
-            if not val and idx + 1 < len(lines):
-                val = lines[idx+1].strip()
-            if val:
-                item_number = val
-
-    if not item_number:
-        id_match = re.search(r"id=(\d+)", url)
-        if id_match:
-            item_number = f"MY64-{toy_brand.replace(' ', '')}-{id_match.group(1)}"
-        else:
-            return
-
-    img_urls = []
-    for img in soup.find_all("img"):
-        src = img.get("src") or img.get("data-src") or ""
-        if src and ("wp-content" in src or "/data/prod/" in src) and not src.endswith(".gif") and "logo" not in src.lower():
-            if src.startswith("."):
-                src = src.lstrip(".")
-            if not src.startswith("http"):
-                src = f"https://www.my64.com.my/{src.lstrip('/')}"
-            if src not in img_urls:
-                img_urls.append(src)
-
-    scale = "1:64"
-    if "1:18" in product_name or "1/18" in product_name or grp_id == "27":
-        scale = "1:18"
-    elif "1:43" in product_name or "1/43" in product_name:
-        scale = "1:43"
-    elif "1:64" in product_name or "1/64" in product_name:
-        scale = "1:64"
-
-    year = None
-    year_conf = None
-    ym = re.search(r"\b(20[12]\d)\b", product_name)
-    if ym:
-        y = int(ym.group(1))
-        if 2018 <= y <= 2030:
-            year = y
-            year_conf = "inferred"
-
-    crawler._save_or_merge_product(
-        item_number=item_number,
-        product_name=product_name,
-        brand=brand,
-        scale=scale,
-        series="Regular Collection" if toy_brand == "Pop Race" else "Regular",
-        img_urls=img_urls,
-        source="my64",
-        release_year=year,
-        release_year_confidence=year_conf,
-        status=None if toy_brand == "Pop Race" else "Released",
-        toy_brand=toy_brand
+def tidy_capitals(name: str) -> str:
+    """PANDEM POCKET BUNNY 34 WHITE -> Pandem Pocket Bunny 34 White, leaving codes (GT3, LBWK) alone."""
+    keep = {"RWB", "LBWK", "EVO", "DLS", "NSX", "LPI", "AMG", "UNO", "EVA", "HKS", "BMW", "STO", "USA", "SGT"}
+    return re.sub(
+        r"(?<![A-Z0-9])[A-Z]{3,}(?![A-Z0-9])",
+        lambda m: m.group() if m.group() in keep else m.group().capitalize(),
+        name,
     )

@@ -35,3 +35,6 @@ raw_*
 test_image.jpg
 
 /reference_htmls/
+
+# SQLite side files
+database/products.db-*

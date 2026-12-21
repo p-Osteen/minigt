@@ -4,6 +4,7 @@ GitHub Pages Auto-Deployment Script for MINI GT Catalog.
 Reads GITHUB_TOKEN from .env file.
 Commits updated catalog data and pushes to GitHub Pages.
 """
+import glob
 import os
 import sys
 import subprocess
@@ -99,16 +100,18 @@ def deploy(log=print) -> bool:
     # -- Stage files --
     log("\n[3/6] Staging files...")
     files_to_add = [
-        "database/products.json",
-        "database/db_manager.py",
-        "database/models.py",
+        "app.py",
+        "database/",
         "crawler/",
+        "tests/",
         "index.html",
         "catalog_print.html",
         "static/",
+        ".github/",
         "README.md",
         "deploy.py",
         ".env.example",
+        ".gitignore",
     ]
     for f in files_to_add:
         _run(["git", "add", "--", f], cwd=cwd)
@@ -116,11 +119,10 @@ def deploy(log=print) -> bool:
 
     # -- Count products for commit message --
     products_count = 0
-    json_path = os.path.join(cwd, "database", "products.json")
-    if os.path.exists(json_path):
+    for json_path in glob.glob(os.path.join(cwd, "database", "products_*.json")):
         try:
             with open(json_path, encoding="utf-8") as f:
-                products_count = len(json.load(f))
+                products_count += len(json.load(f))
         except Exception:
             pass
 

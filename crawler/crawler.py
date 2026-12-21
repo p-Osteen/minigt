@@ -7,11 +7,13 @@ import sys
 import re
 import json
 import time
+import datetime
 import hashlib
 import logging
 import threading
 import urllib.parse
 import warnings
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Set, Optional
 
@@ -63,6 +65,29 @@ D_PREFIX_RE = re.compile(r"^D", re.IGNORECASE)
 # DB write batch size
 BATCH_SIZE = 50
 
+# Pages describing a single product rarely change, so they may be served from
+# cache. Everything else (listings, sitemaps, wiki tables) is where new releases
+# show up and must always be fetched live.
+CACHEABLE_SOURCES = {"official_detail", "myminigt", "diecastsociety_post"}
+
+# Cached detail pages are refreshed after this many days (they also hold the pre-order status)
+CACHE_TTL_DAYS = 3
+
+# Parallel requests per site
+HOST_CONCURRENCY = 10
+
+# Give up on a site for the rest of the run after this many failures in a row
+HOST_FAILURE_LIMIT = 6
+
+# How often a task is retried after its parser raises
+MAX_TASK_ATTEMPTS = 2
+
+
+def availability_key(item_number: str) -> str:
+    """Item code without punctuation and MINI GT's steering suffix (MGT00022L)."""
+    code = re.sub(r"[^A-Z0-9]", "", item_number.upper())
+    return re.sub(r"^(MGT\d{5}|KHMG\d{3})[A-Z]\w*$", r"\1", code)
+
 
 class MINI_GTCrawler:
     def __init__(self, max_workers: int = 20, rate_limit_delay: float = 0.2):
@@ -70,6 +95,8 @@ class MINI_GTCrawler:
         self.rate_limit_delay = rate_limit_delay
         self.crawler_state = self._load_state()
         self._session = self._make_session()
+        self._host_slots = {}
+        self._host_failures = defaultdict(int)
         # Dynamic task counters
         self._total_tasks = 0
         self._completed_tasks = 0
@@ -89,9 +116,9 @@ class MINI_GTCrawler:
         """Creates a requests Session with connection pooling and retry logic."""
         session = requests.Session()
         retry = Retry(
-            total=3,
+            total=1,
             backoff_factor=0.4,
-            status_forcelist=[429, 500, 502, 503, 504],
+            status_forcelist=[500, 502, 503, 504],
             allowed_methods=["GET", "HEAD"],
         )
         adapter = HTTPAdapter(
@@ -194,7 +221,11 @@ class MINI_GTCrawler:
         cache_file = os.path.join(root_dir, "cache", "html", f"{url_hash}.html")
 
         # Serve from cache — NO rate-limit delay needed
-        if use_cache and os.path.exists(cache_file):
+        cache_is_fresh = (
+            os.path.exists(cache_file)
+            and time.time() - os.path.getmtime(cache_file) < CACHE_TTL_DAYS * 86400
+        )
+        if use_cache and cache_is_fresh:
             try:
                 with open(cache_file, "r", encoding="utf-8") as f:
                     return f.read()
@@ -202,12 +233,12 @@ class MINI_GTCrawler:
                 logger.warning(f"Failed to read cache for {url}: {e}")
 
         # For diecastsilkroad.com, Tarmac, Shopify, and Fandom hub pages, use curl.exe via subprocess to bypass rate limits/anti-bot protection
-        if "diecastsilkroad.com" in url or "tarmacworks.com" in url or "treasuredmodels.com" in url or ("/wiki/" in url and "fandom.com" in url):
+        if "diecastsilkroad.com" in url or "tarmacworks.com" in url or "treasuredmodels.com" in url:
             import subprocess
             try:
                 result = subprocess.run(
                     [
-                        "curl.exe", "-s", "-L",
+                        "curl", "-s", "-L", "--max-time", "40",
                         "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                         url
                     ],
@@ -234,10 +265,24 @@ class MINI_GTCrawler:
         else:
             time.sleep(self.rate_limit_delay)
 
-        max_retries = 5
+        host = urllib.parse.urlparse(url).netloc
+        with state_lock:
+            slot = self._host_slots.setdefault(host, threading.Semaphore(HOST_CONCURRENCY))
+        with slot:
+            if self._host_failures[host] >= HOST_FAILURE_LIMIT:
+                return None
+            content = self._fetch_live(url, cache_file)
+            self._host_failures[host] = 0 if content is not None else self._host_failures[host] + 1
+            if self._host_failures[host] == HOST_FAILURE_LIMIT:
+                logger.error(f"{host} is not responding; skipping it for the rest of this run.")
+            return content
+
+    def _fetch_live(self, url: str, cache_file: str) -> Optional[str]:
+        """Downloads a page and stores it in the cache."""
+        max_retries = 3
         for attempt in range(max_retries):
             try:
-                resp = self._session.get(url, timeout=30, verify=False)
+                resp = self._session.get(url, timeout=20, verify=False)
                 
                 # Handle rate limiting with exponential backoff
                 if resp.status_code == 429:
@@ -249,6 +294,11 @@ class MINI_GTCrawler:
                     time.sleep(backoff)
                     continue
                 
+                # A missing page is an answer, not an outage: retrying will not help
+                if resp.status_code in (404, 410):
+                    logger.warning(f"Not found: {url}")
+                    return ""
+
                 resp.raise_for_status()
                 content = resp.text
 
@@ -282,25 +332,15 @@ class MINI_GTCrawler:
         """Discovers product listing URLs from the specified brand(s)."""
         logger.info("Starting Crawl Discovery Phase...")
         
-        # Clear crawled URLs cache for the target brand(s) during fresh discovery
-        if brand_limit:
-            patterns = {
-                "MINI GT": ["minigt.tsm-models.com", "myminigt.com", "minigt.fandom.com"],
-                "Pop Race": ["pop-race.fandom.com", "diecastsociety.com", "my64.com.my/usr/product.aspx?pgid=4&grpid=28"],
-                "Tarmac Works": ["tarmacworks.fandom.com", "tarmacworks.com"],
-                "INNO64": ["my64.com.my/usr/product.aspx?pgid=4&grpid=26"],
-                "Trends Hobby": ["treasuredmodels.com"]
-            }
-            brand_pats = patterns.get(brand_limit, [])
-            crawled = self.crawler_state.get("crawled_urls", [])
-            self.crawler_state["crawled_urls"] = [
-                u for u in crawled if not any(p in u for p in brand_pats)
-            ]
-        else:
-            self.crawler_state["crawled_urls"] = []
+        # A fresh discovery visits everything again. The list of visited pages only
+        # serves to resume an interrupted run; unchanged detail pages come from cache.
+        self.crawler_state["crawled_urls"] = []
 
         pending = []
         brands_to_run = [brand_limit] if brand_limit else list(self.handlers.keys())
+        availability = self.crawler_state.setdefault("availability", {})
+        for brand in brands_to_run:
+            availability[brand] = {"preorder": [], "arrived": []}
         for brand in brands_to_run:
             handler = self.handlers.get(brand)
             if not handler:
@@ -318,6 +358,35 @@ class MINI_GTCrawler:
     # ------------------------------------------------------------------ #
     #  Data Saving — URL-Only, No Image Downloads                         #
     # ------------------------------------------------------------------ #
+
+    def note_availability(self, toy_brand: str, item_number: str, preorder: bool) -> None:
+        """Records that a source offers a model for pre-order, or sells it as a regular item."""
+        known = self.crawler_state.setdefault("availability", {}).setdefault(
+            toy_brand, {"preorder": [], "arrived": []}
+        )
+        codes = known["preorder" if preorder else "arrived"]
+        key = availability_key(item_number)
+        if key not in codes:
+            codes.append(key)
+
+    def apply_availability(self) -> None:
+        """
+        Sets each model's status from this run's evidence. A pre-order mark lingers on
+        some sites after the release, so a shop selling the model normally outweighs it,
+        and so does a release year that has passed.
+        """
+        this_year = datetime.date.today().year
+        for toy_brand, known in self.crawler_state.get("availability", {}).items():
+            if not known["preorder"]:
+                continue  # nothing collected: keep the statuses we have
+            preorders = set(known["preorder"]) - set(known["arrived"])
+            with get_db_session() as session:
+                for p in session.query(get_product_model(toy_brand)):
+                    if (p.status or "").lower() != "cancelled":
+                        upcoming = (p.release_year or this_year) >= this_year
+                        on_preorder = upcoming and availability_key(p.item_number) in preorders
+                        p.status = "Pre-Order" if on_preorder else "Released"
+            logger.info(f"{toy_brand}: {len(preorders)} models on pre-order.")
 
     def _save_or_merge_product(
         self,
@@ -363,6 +432,10 @@ class MINI_GTCrawler:
                 logger.debug(f"Skipping A-prefix product: {clean_num}")
                 return
 
+            # --- Placeholders for numbers that were never released ---
+            if re.fullmatch(r"\s*(BBR\w+\s+)?(NOT\s+PRESENTED|CANCELLED\s+(MODEL|SET))\s*", product_name, re.IGNORECASE):
+                return
+
             # --- MJ-suffix filter: never save these ---
             if clean_num.endswith("MJ"):
                 logger.debug(f"Skipping MJ-suffix product: {clean_num}")
@@ -373,10 +446,16 @@ class MINI_GTCrawler:
             if not clean_num:
                 return
 
+        # Keep the code as printed on the box (T64-003-RE) for display
+        printed_code = re.sub(r"\s+", " ", item_number).strip().upper()
+        if printed_code != clean_num and re.sub(r"[^A-Z0-9]", "", printed_code) == clean_num:
+            attributes = {**(attributes or {}), "code": printed_code}
+
         brand = brand.strip() or "MINI GT"
         product_name = product_name.strip()
-        if toy_brand == "MINI GT" or toy_brand == "Pop Race":
-            status = None
+        if (status or "").lower().startswith("pre"):
+            self.note_availability(toy_brand, clean_num, preorder=True)
+            status = None  # decided in apply_availability() once all sources are in
             
         if toy_brand == "MINI GT":
             # --- Brand normalization ---
@@ -423,11 +502,9 @@ class MINI_GTCrawler:
                     elif toy_brand == "Tarmac Works":
                         prio_map = {"shopify": 1, "shopify_json": 1, "fandom": 2}
                     elif toy_brand == "INNO64":
-                        prio_map = {"official": 1, "woocommerce_detail": 1, "my64": 2}
-                    elif toy_brand == "Trends Hobby":
-                        prio_map = {"shopify": 1, "shopify_json": 1, "shopify_detail": 2}
+                        prio_map = {"official": 1, "woocommerce_detail": 1, "fandom": 2}
                     else:  # Pop Race and fallback
-                        prio_map = {"fandom": 1, "fandom_list": 1, "diecastsociety": 2, "my64": 3}
+                        prio_map = {"fandom": 1, "fandom_list": 1, "diecastsociety": 2}
                     incoming_prio = prio_map.get(source.lower(), 9)
                     existing_prio = prio_map.get((existing.source or "").lower(), 9)
 
@@ -460,8 +537,9 @@ class MINI_GTCrawler:
                                 existing.attributes = json.dumps(attributes, ensure_ascii=False)
                         logger.debug(f"Overwrote product {clean_num} with higher-priority source data")
                     elif incoming_prio == existing_prio:
-                        # Tie-breaker: keep the longer product name, do not merge images
-                        if len(product_name) > len(existing.product_name):
+                        # A wiki lists one model on several pages, some with shorter names;
+                        # other sources have one page per model, so take corrections as-is.
+                        if source != "fandom" or len(product_name) > len(existing.product_name):
                             existing.product_name = product_name
                         
                         existing_is_generic = (existing.series or "").strip().lower() in ("regular", "regular collection", "")
@@ -471,11 +549,17 @@ class MINI_GTCrawler:
                             
                         if sub_series and sub_series != "Regular":
                             existing.sub_series = sub_series
-                        if existing.release_year is None:
+                        # The same source is authoritative for its own data: accept
+                        # rescheduled release years, status changes and new image URLs.
+                        if release_year is not None and (
+                            existing.release_year is None or release_year_confidence == "confirmed"
+                        ):
                             existing.release_year = release_year
                             existing.release_year_confidence = release_year_confidence
-                        if existing.status is None:
+                        if status is not None:
                             existing.status = status
+                        if clean_img_urls:
+                            existing.set_images(clean_img_urls)
                         if attributes:
                             try:
                                 existing_attrs = json.loads(existing.attributes) if existing.attributes else {}
@@ -484,11 +568,18 @@ class MINI_GTCrawler:
                             except Exception:
                                 existing.attributes = json.dumps(attributes, ensure_ascii=False)
                     else:
-                        if existing.release_year is None and release_year is not None:
+                        if release_year is not None and (
+                            existing.release_year is None
+                            or (release_year_confidence == "confirmed" and existing.release_year_confidence == "inferred")
+                        ):
                             existing.release_year = release_year
                             existing.release_year_confidence = release_year_confidence
                         if (not existing.status or existing.status.lower() == "released") and status and status.lower() not in ("released", "none"):
                             existing.status = status
+                        # Extra facts the better source does not have are still welcome
+                        if attributes:
+                            existing_attrs = json.loads(existing.attributes) if existing.attributes else {}
+                            existing.attributes = json.dumps({**attributes, **existing_attrs}, ensure_ascii=False)
                         logger.debug(f"Ignored lower-priority source data for product {clean_num}")
                         
                     # Fallback image assignment: if existing has no valid image but incoming does
@@ -511,7 +602,10 @@ class MINI_GTCrawler:
                         release_year=release_year,
                         release_year_confidence=release_year_confidence,
                         status=status,
-                        attributes=json.dumps(attributes, ensure_ascii=False) if attributes else None
+                        attributes=json.dumps(
+                            {**(attributes or {}), "date_added": datetime.date.today().isoformat()},
+                            ensure_ascii=False
+                        )
                     )
                     new_prod.set_images(clean_img_urls)
                     session.add(new_prod)
@@ -561,7 +655,7 @@ class MINI_GTCrawler:
                         with counter_lock:
                             self._completed_tasks += 1
                         continue
-                    fut = executor.submit(self.fetch_url, url, True)
+                    fut = executor.submit(self.fetch_url, url, task["source"] in CACHEABLE_SOURCES)
                     future_to_task[fut] = task
 
                 for future in as_completed(future_to_task):
@@ -587,11 +681,12 @@ class MINI_GTCrawler:
                             crawled_urls.add(url)
                     except Exception as e:
                         logger.error(f"Error executing task for {url}: {e}")
-                        # Re-queue failed task (only once)
-                        with state_lock:
-                            pending_queue.append(task)
-                        with counter_lock:
-                            self._total_tasks += 1  # count the re-queued task
+                        task["attempts"] = task.get("attempts", 0) + 1
+                        if task["attempts"] < MAX_TASK_ATTEMPTS:
+                            with state_lock:
+                                pending_queue.append(task)
+                            with counter_lock:
+                                self._total_tasks += 1  # count the re-queued task
 
                     with counter_lock:
                         self._completed_tasks += 1
@@ -611,6 +706,8 @@ class MINI_GTCrawler:
             self.crawler_state["pending_urls"] = []
             self.crawler_state["crawled_urls"] = list(crawled_urls)
         self.save_state()
+
+        self.apply_availability()
 
         logger.info("Crawl execution phase complete. Syncing database to products.json...")
         sync_to_json()

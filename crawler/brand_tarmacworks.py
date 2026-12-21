@@ -6,7 +6,8 @@ import urllib.parse
 from typing import List, Dict, Set, Optional
 from bs4 import BeautifulSoup
 
-from crawler.utils import clean_fandom_image_url, get_row_product_images
+from crawler.retailers import parse_retailer_page, retailer_tasks
+from crawler.utils import cell_text, clean_fandom_image_url, expand_table, get_row_product_images
 
 logger = logging.getLogger("crawler")
 
@@ -33,7 +34,7 @@ class TarmacWorksBrandHandler:
             if apcontinue:
                 api_url += f"&apcontinue={urllib.parse.quote(apcontinue)}"
             
-            res_json = self.crawler.fetch_url(api_url, use_cache=True)
+            res_json = self.crawler.fetch_url(api_url, use_cache=False)
             if not res_json:
                 break
             try:
@@ -57,12 +58,15 @@ class TarmacWorksBrandHandler:
                 logger.error(f"Error fetching Tarmac Works allpages: {e}")
                 break
 
-        return pending
+        return pending + retailer_tasks("Tarmac Works")
 
     def parse_task(self, html_or_json: str, task: Dict) -> Optional[List[Dict]]:
         source = task["source"]
         meta = task["meta"]
-        if source == "shopify_json":
+        if source == "retailer":
+            return parse_retailer_page(self.crawler, html_or_json, task, "Tarmac Works", self._detect_car_brand)
+
+        elif source == "shopify_json":
             try:
                 data = json.loads(html_or_json)
                 products = data.get("products", [])
@@ -71,6 +75,8 @@ class TarmacWorksBrandHandler:
 
                 for p in products:
                     title = p.get("title", "").strip()
+                    if not self._is_model_car(p):
+                        continue
                     # Tarmac SKU code format e.g. T64-001-WH or T64R-002-RE
                     sku = p.get("variants", [{}])[0].get("sku", "") or ""
                     if not sku:
@@ -81,64 +87,18 @@ class TarmacWorksBrandHandler:
                     if not sku:
                         continue
 
-                    # Extract brand / maker
-                    brand = "Tarmac Works"
-                    vendor = p.get("vendor", "")
-                    if vendor and vendor.lower() not in ("tarmac works", "tarmac"):
-                        brand = vendor
-                    else:
-                        brand_match = re.search(r"^[A-Z0-9\s.-]+(?=\s-\s|\s//)", title, re.I)
-                        if brand_match:
-                            brand = brand_match.group(0).strip()
-
-                    # Series line detection — match all official Tarmac Works product lines
-                    series = "Regular"
-                    tags = p.get("tags", [])
-                    product_type = p.get("product_type", "")
-                    for t in tags:
-                        tl = t.lower()
-                        if "collab64" in tl:
-                            series = "COLLAB64"
-                        elif "global64" in tl:
-                            series = "GLOBAL64"
-                        elif "hobby64+" in tl:
-                            series = "HOBBY64+"
-                        elif "hobby64" in tl:
-                            series = "HOBBY64"
-                        elif "road64" in tl:
-                            series = "ROAD64"
-                        elif "parts64" in tl:
-                            series = "PARTS64"
-                        elif "truck64" in tl or "trucks64" in tl:
-                            series = "TRUCKS64"
-                        elif "special" in tl or "limited" in tl:
-                            if series == "Regular":
-                                series = "Special Edition"
-
-                    img_urls = []
-                    for img in p.get("images", []):
-                        src = img.get("src")
-                        if src:
-                            img_urls.append(src.split("?")[0])
-
-                    year = None
-                    ym = re.search(r"\b(20\d{2})\b", title)
-                    if ym:
-                        year = int(ym.group(1))
-
-                    attributes = {}
-                    if tags:
-                        attributes["tags"] = tags
-                    if product_type:
-                        attributes["product_type"] = product_type
-
                     # Clean SKU
                     sku = re.sub(r"\s*\((?:bundle|set)\)", "", sku, flags=re.I).strip()
+                    # The blister pack ("T64G-073-RE-B") holds the same car as the box
+                    if "(blister)" in title.lower():
+                        sku = re.sub(r"-B$", "", sku)
+                        title = re.sub(r"\s*\(blister\)", "", title, flags=re.I)
 
                     # Clean product name
                     product_name = title
                     product_name = re.sub(r"^\s*1[:/]64\s+", "", product_name, flags=re.I)
-                    product_name = re.sub(r"\s*-\s*Tarmac Works.*$", "", product_name, flags=re.I)
+                    product_name = re.sub(r"\b1[:/]64\s+", "", product_name)
+                    product_name = re.sub(r"\s*-\s*(Tarmac Works|(J Collection |Schuco )?COLLAB64).*$", "", product_name, flags=re.I)
                     product_name = re.sub(r"\s*-\s*Tarmac Cards.*$", "", product_name, flags=re.I)
                     product_name = product_name.strip(" -–") or title
 
@@ -187,15 +147,12 @@ class TarmacWorksBrandHandler:
                         if src:
                             img_urls.append(src.split("?")[0])
 
+                    # Years in the title are race seasons ("Le Mans 1984"), not release
+                    # years. Listings get re-published, so created_at is the best signal.
                     year = None
-                    ym = re.search(r"\b(20\d{2})\b", title)
+                    ym = re.search(r"^(20[12]\d)", p.get("created_at") or p.get("published_at") or "")
                     if ym:
                         year = int(ym.group(1))
-                    if not year:
-                        pub = p.get("published_at") or p.get("created_at") or ""
-                        ym = re.search(r"^(20[12]\d)", pub)
-                        if ym:
-                            year = int(ym.group(1))
 
                     attributes = {}
                     if tags:
@@ -241,15 +198,19 @@ class TarmacWorksBrandHandler:
                 return None
 
             page_name = meta.get("page_name", "")
+            # Line and year overviews only list castings; each model has its own page
+            if page_name.isdigit() or re.fullmatch(r"(HOBBY|GLOBAL|ROAD|COLLAB|PARTS|TRUCKS?)\d+\+?", page_name):
+                return None
             page_year = int(page_name) if page_name.isdigit() and 2015 <= int(page_name) <= 2030 else None
             car_brand_from_page = self._detect_car_brand(page_name)
 
             for table in soup.find_all("table"):
-                rows = table.find_all("tr")
+                rows = expand_table(table)
                 if not rows:
                     continue
 
-                headers = [c.get_text(strip=True).lower() for c in rows[0].find_all(["th", "td"])]
+                rows = self._fact_sheet_to_rows(rows) or rows
+                headers = [cell_text(rows[0], i).lower() for i in range(len(rows[0]))]
                 code_idx = name_idx = desc_idx = brand_idx = series_idx = photo_idx = release_idx = -1
 
                 for idx, h in enumerate(headers):
@@ -268,53 +229,51 @@ class TarmacWorksBrandHandler:
                     elif any(k in h for k in ("release", "date", "year")):
                         release_idx = idx
 
+                # A two-column SKU / NAME table lists castings, not models
+                if sorted(headers) == ["name", "sku"]:
+                    continue
                 if code_idx == -1 and name_idx == -1 and desc_idx == -1:
                     continue
 
-                last_series = "Regular"
-                last_year = page_year
-
-                for row in rows[1:]:
-                    cells = row.find_all(["td", "th"])
-                    if not cells:
-                        continue
-
+                for cells in rows[1:]:
                     # 1. SKU extraction
                     item_number = ""
-                    if code_idx != -1 and code_idx < len(cells):
-                        item_number = cells[code_idx].get_text(strip=True)
+                    if code_idx != -1:
+                        item_number = cell_text(cells, code_idx)
                     if not item_number:
-                        for c in cells:
-                            txt = c.get_text(strip=True)
+                        for i in range(len(cells)):
+                            txt = cell_text(cells, i)
                             m = re.search(r"\b(T64[A-Z0-9-]*|T43[A-Z0-9-]*|T18[A-Z0-9-]*)\b", txt)
                             if m:
                                 item_number = m.group(1).upper()
                                 break
 
-                    if not item_number or item_number in ("-", "", "N/A", "TBD"):
+                    if not re.search(r"\d", item_number):
                         continue
 
                     # 2. Product Name
                     raw_name = ""
-                    if name_idx != -1 and name_idx < len(cells):
-                        raw_name = cells[name_idx].get_text(strip=True)
-                    if not raw_name and desc_idx != -1 and desc_idx < len(cells):
-                        raw_name = cells[desc_idx].get_text(strip=True)
+                    if name_idx != -1:
+                        raw_name = cell_text(cells, name_idx)
+                    if not raw_name:
+                        raw_name = cell_text(cells, desc_idx)
 
                     if not raw_name:
                         raw_name = page_name
 
                     # Combine page name and description if description doesn't include the car name
                     clean_page = re.sub(r"\s*\([^)]*\)", "", page_name).strip()
-                    if clean_page and clean_page.lower() not in raw_name.lower() and not page_name.isdigit():
+                    plain = lambda s: re.sub(r"[^A-Z0-9]", "", s.upper())
+                    is_sku_page = plain(clean_page) == plain(item_number)
+                    if clean_page and not is_sku_page and clean_page.lower() not in raw_name.lower() and not page_name.isdigit():
                         product_name = f"{page_name} - {raw_name}".strip(" -–")
                     else:
                         product_name = raw_name
 
                     # 3. Automotive Brand
                     brand = "Tarmac Works"
-                    if brand_idx != -1 and brand_idx < len(cells):
-                        b_txt = cells[brand_idx].get_text(strip=True)
+                    if brand_idx != -1:
+                        b_txt = cell_text(cells, brand_idx)
                         if b_txt:
                             brand = b_txt
                     if brand == "Tarmac Works":
@@ -323,12 +282,8 @@ class TarmacWorksBrandHandler:
                         brand = car_brand_from_page
 
                     # 4. Series
-                    series = last_series
-                    if series_idx != -1 and series_idx < len(cells):
-                        s_txt = cells[series_idx].get_text(strip=True)
-                        if s_txt:
-                            series = s_txt
-                            last_series = s_txt
+                    # Series cells are often written vertically ("H O B B Y 6 4")
+                    series = cell_text(cells, series_idx).replace(" ", "") or "Regular"
                     if series in ("Regular", "", "-"):
                         if item_number.startswith("T64G-"):
                             series = "GLOBAL64"
@@ -338,34 +293,35 @@ class TarmacWorksBrandHandler:
                             series = "HOBBY64"
 
                     # 5. Release Year
-                    release_year = last_year
+                    release_year = page_year
                     release_year_confidence = "confirmed" if release_year else None
-                    if release_idx != -1 and release_idx < len(cells):
-                        rel_val = cells[release_idx].get_text(strip=True)
+                    if release_idx != -1:
+                        rel_val = cell_text(cells, release_idx)
                         ym = re.search(r"(20\d{2})", rel_val)
                         if ym:
                             y = int(ym.group(1))
                             if 2015 <= y <= 2030:
                                 release_year = y
                                 release_year_confidence = "confirmed"
-                                last_year = y
-
-                    if release_year is None:
-                        ym = re.search(r"\b(20\d{2})\b", product_name)
-                        if ym:
-                            y = int(ym.group(1))
-                            if 2015 <= y <= 2030:
-                                release_year = y
-                                release_year_confidence = "inferred"
 
                     # 6. Images
-                    img_urls = get_row_product_images(row)
-                    if not img_urls and photo_idx != -1 and photo_idx < len(cells):
-                        img_tag = cells[photo_idx].find("img")
+                    photo = cells[photo_idx] if 0 <= photo_idx < len(cells) else None
+                    img_urls = get_row_product_images(photo) if photo else []
+                    if not img_urls and photo:
+                        img_tag = photo.find("img")
                         if img_tag:
                             img_url = img_tag.get("data-src") or img_tag.get("src", "")
                             if img_url and "data:image" not in img_url:
                                 img_urls = [clean_fandom_image_url(img_url)]
+                    if not img_urls and is_sku_page:
+                        # Single-model pages keep their photos outside the table
+                        for img in soup.find_all("img"):
+                            src = img.get("data-src") or img.get("src", "")
+                            if src.startswith("http"):
+                                img_urls.append(clean_fandom_image_url(src))
+                        # Photos are named after the model; the rest are event logos
+                        named = [u for u in img_urls if clean_page.split(" ")[0].lower() in urllib.parse.unquote(u).lower()]
+                        img_urls = named or img_urls
 
                     self.crawler._save_or_merge_product(
                         item_number=item_number,
@@ -377,11 +333,34 @@ class TarmacWorksBrandHandler:
                         source="fandom",
                         release_year=release_year,
                         release_year_confidence=release_year_confidence,
-                        status="Released",
+                        status="Cancelled" if "(cancelled)" in page_name.lower() else "Released",
                         toy_brand="Tarmac Works"
                     )
 
         return None
+
+    @staticmethod
+    def _fact_sheet_to_rows(rows: List[List]) -> Optional[List[List]]:
+        """
+        Single-model pages stack their facts vertically (a "Description" banner, the
+        text, then Date / SKU / Series rows). Turns that into a header and one data row.
+        """
+        labels = {cell_text(r, 0).lower(): r[1] for r in rows if len(r) > 1}
+        if "sku" not in labels or cell_text(rows[0], 0).lower() != "description" or len(rows) < 2:
+            return None
+        labels["description"] = rows[1][0]
+        header = BeautifulSoup("".join(f"<td>{k}</td>" for k in labels), "lxml").find_all("td")
+        return [header, list(labels.values())]
+
+    @staticmethod
+    def _is_model_car(p: Dict) -> bool:
+        """The official store also sells trading cards, apparel and other makers' models."""
+        if (p.get("vendor") or "").lower() in ("minichamps", "american diorama", "redemption"):
+            return False
+        product_type = (p.get("product_type") or "").lower()
+        if re.match(r"1[/:]\d+", product_type):
+            return True
+        return not product_type and bool(re.match(r"\s*1[/:](18|43|64)\b", p.get("title") or ""))
 
     @staticmethod
     def _detect_car_brand(text: str) -> str:

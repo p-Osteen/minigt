@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="referrer" content="no-referrer">
-  <title>MINI GT Print Catalog</title>
+  <title>Print Catalog</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
   <style>
@@ -107,7 +107,7 @@
 <body>
 
 <div class="ctrl-bar" id="ctrlBar">
-  <strong>MINI GT Print Preview</strong>
+  <strong id="printTitle">Print Preview</strong>
   <span id="modelCountLabel">Loading…</span>
   <div class="ctrl-spacer"></div>
   <button class="btn-print-now" onclick="window.print()">🖨 Print / Save PDF</button>
@@ -117,18 +117,18 @@
 
 <script>
 (function() {
-  // Parse query params
-  const params = new URLSearchParams(window.location.search);
-  const cols = parseInt(params.get('cols') || '4', 10);
-  const rawData = params.get('data');
+  // Written by exportCatalog() in index.html
+  let job = {};
+  try { job = JSON.parse(localStorage.getItem('printCatalog')) || {}; } catch (e) { }
+  const cols = job.cols || 4;
+  const products = job.products || [];
+  if (job.brand) {
+    document.getElementById('printTitle').textContent = `${job.brand} Print Preview`;
+    document.title = `${job.brand} Catalog`;
+  }
 
   const grid = document.getElementById('printGrid');
   grid.style.gridTemplateColumns = `repeat(${cols}, 1fr)`;
-
-  let products = [];
-  if (rawData) {
-    try { products = JSON.parse(rawData); } catch(e) { }
-  }
 
   document.getElementById('modelCountLabel').textContent =
     `${products.length.toLocaleString()} model${products.length !== 1 ? 's' : ''} · ${cols} columns`;
@@ -148,7 +148,6 @@
       const img = document.createElement('img');
       img.src = p.i;
       img.alt = p.t || '';
-      img.loading = 'lazy';
       imgDiv.appendChild(img);
       card.appendChild(imgDiv);
     } else {

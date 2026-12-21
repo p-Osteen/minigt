@@ -8,6 +8,8 @@ CANONICAL_MAKERS = [
     "Lamborghini", "Lancia", "Lincoln", "Lotus", "Maserati", "Mazda", "McLaren",
     "Nissan", "Pagani", "Porsche", "RUF", "Shelby", "Subaru", "Toyota", "Volkswagen",
     "Tyrrell", "Sikorsky", "Isuzu", "Citroën", "Red Bull Racing", "AlphaTauri", 
+    "Mitsubishi", "Volvo", "Hino", "Opel", "Saab", "Kimera", "Apollo", "Dallara", "Scania",
+    "Toleman", "Yangwang", "Gunther Werks",
     "Sauber", "Haas", "Williams", "Alpine", "Singer", "Peugeot", "Suzuki", "Koenigsegg"
 ]
 
@@ -52,6 +54,77 @@ MAKER_MAPPING = {
     "williams": "Williams",
     "alpine": "Alpine"
 }
+
+# Same lower bounds as the per-brand year checks in classify_product
+FIRST_RELEASE_YEAR = {
+    "Pop Race": 2019,
+    "Tarmac Works": 2015,
+    "INNO64": 2016,
+    "Trends Hobby": 2020,
+}
+
+NOT_A_CAR_BRAND = {
+    "MINI GT", "Full Collection", "LB Works", "LB Works Exclusives", "OEM", "Regional Exclusive Items",
+    "Shared Toolings (TINY 微影)", "Website Unlisted Models", "Limited Models", "Mijo Exclusives",
+    "Oracle", "Range Rover",
+}
+
+INNO64_RACING_SERIES = [
+    ("Macau Guia", r"macau|\bguia\b"),
+    ("JGTC", r"\bJGTC\b"),
+    ("JTCC", r"\bJTCC\b"),
+    ("JTC", r"\bJTC\b"),
+    ("Super Taikyu", r"super taikyu"),
+    ("N2", r"\bN2\b"),
+]
+
+# Used only when a name mentions no maker: tuner names, then chassis codes
+NAME_HINTS = [
+    ("RWB", r"rauh.?welt|\brwb|\d{3}rwb"),
+    ("Accessories", r"garage tools|wheels?\b|\bbbs\b|te37|\boz (sparco|rally)|work meister|rotiform|outlaw 001"
+                    r"|display case|figure set|parking lot|paddock|race day|beach girls|car meet"),
+    ("Yangwang", r"yang ?wang"),
+    ("Nissan", r"\bv?r3[1-5]\b|bcnr33|bnr3[24]|er34|35 ?gt-?rr|\bs1[345]\b|s30z|\b(240|350|370|400)z|r89c|skyline|silvia"
+               r"|laurel|stagea|\b35 final|gt-?r\b|pocket bunny (32|34)|super silhouette 15"),
+    ("Mazda", r"\brx-?[378]\b|fd3s|fc3s"),
+    ("Toyota", r"\bz?l?86\b|gr ?86|\ba[89]0\b|soarer|chaser|hilux|hiace"),
+    ("Honda", r"\be[gfk]\d\b|fl5|\bdc[25]\b"),
+    ("Mitsubishi", r"fuso|\bevo(lution)?\b"),
+    ("Ferrari", r"\b308\b|\bf40\b"),
+    ("Lamborghini", r"miura|countach|hurac"),
+    ("McLaren", r"\b720s\b|\bp1\b"),
+    ("BMW", r"\be30\b|\be36\b"),
+    ("Datsun", r"\b(510|620)\b"),
+    ("Porsche", r"\b(911|930|935|964|992|993|997)\b|lbwk997"),
+]
+
+
+def car_brand_from_name(name: str) -> Optional[str]:
+    maker = get_manufacturers(name, "", "")[0]
+    # "RWB" and "Accessories" say more than a maker mentioned in passing
+    for hint, pattern in NAME_HINTS:
+        if (not maker or hint in ("RWB",)) and re.search(pattern, name, re.IGNORECASE):
+            return hint
+    return maker
+
+
+# The sources spell one category in several ways
+CATEGORY_NAMES = {
+    "MINI GT": {
+        "REGULAR": "Regular", "DIECAST MODEL": "Regular",
+        "REGULAR EXCLUSIVE PRODUCT": "Exclusive", "EXCLUSIVE": "Exclusive",
+        "EXPO": "Expo", "EXPO 1": "Expo", "EXPO 2": "Expo",
+        "LIMITED EDITION": "Limited Edition", "LTDEDN": "Limited Edition",
+        "CUSTOM MODEL": "Custom", "REGULAR GIFT BOX": "Gift Box", "SUPER GT SERIES": "Super GT",
+        "CHARITY EVENT SPECIAL": "Charity Special", "007 MOVIE CAR": "007 Movie Car",
+        "DIRECTOR'S GIFT": "Director's Gift",
+    },
+    "INNO64": {
+        "Regular": "Diecast", "Uncategorized": "Diecast",
+        "Boxset Edition": "Box Set", "Limited Editions": "Limited Edition",
+    },
+}
+
 
 def is_cancelled_product(name: str, series: str, status: Optional[str]) -> bool:
     """Central check for cancelled or discontinued placeholder models."""
@@ -119,7 +192,58 @@ def classify_product(d: dict, toy_brand: str) -> dict:
     """Apply brand-specific taxonomy and categorization to product dictionary."""
     name = (d.get("product_name") or "").lower()
     series = (d.get("series") or "").lower()
-    
+
+    # Models cannot predate their maker: such a year is the race season or car
+    # generation from the title ("Macau 2012"), not a release date.
+    if d.get("release_year") and d["release_year"] < FIRST_RELEASE_YEAR.get(toy_brand, 0):
+        d["release_year"] = d["release_year_confidence"] = d["year"] = None
+
+    # INNO64 uploaded its back catalog to the new shop from May to August 2025, so
+    # that upload date says nothing about when those models came out.
+    if (toy_brand == "INNO64" and d.get("release_year") == 2025
+            and d.get("release_year_confidence") == "inferred"
+            and re.search(r"/uploads/2025/0[5-8]/", (d.get("images") or [""])[0])):
+        d["release_year"] = d["release_year_confidence"] = d["year"] = None
+
+    if toy_brand == "MINI GT":
+        title = d.get("product_name") or ""
+        # Worked out anew every time: a number that was once "not presented" can be
+        # announced later, and must not stay marked as cancelled
+        d["is_cancelled"] = is_cancelled_product(title, "", d.get("status"))
+        if d["is_cancelled"]:
+            d["status"] = "Cancelled"
+        title = re.sub(r"^cancelled (model|set)\s+", "", title, flags=re.IGNORECASE)
+        # BBR models have their own codes; MGT064xx only exists in our database
+        bbr = re.match(r"(BBR[A-Z]{3}\d+)\s+", title)
+        if bbr:
+            d["code"] = bbr.group(1)
+            title = title[bbr.end():]
+        d["product_name"] = title
+
+    d["series"] = CATEGORY_NAMES.get(toy_brand, {}).get(d.get("series"), d.get("series"))
+
+    # Wiki page names that were once stored as the car brand
+    if toy_brand == "MINI GT" and d.get("brand") in NOT_A_CAR_BRAND:
+        d["brand"] = d.get("manufacturer") or "MINI GT"
+
+    # A few shop titles leaked into this field ("Toyota Hilux Revo One Make Race")
+    if len(d.get("brand") or "") > 20 and d.get("manufacturer"):
+        d["brand"] = d["manufacturer"]
+    if d.get("brand") in ("LBWK", "Liberty Walk"):
+        d["brand"] = toy_brand  # a tuner; look for the car itself in the name
+
+    if toy_brand != "Trends Hobby" and d.get("brand") == toy_brand:
+        d["brand"] = car_brand_from_name(d["product_name"]) or toy_brand
+    if d.get("manufacturer") in (None, toy_brand):
+        d["manufacturer"] = None
+        if d.get("brand") and d["brand"] != toy_brand:
+            d["manufacturer"] = get_manufacturers(d["product_name"], d["brand"], d.get("series") or "")[0]
+
+    if toy_brand == "Tarmac Works":
+        for prefix, scale in (("T43", "1:43"), ("T18", "1:18")):
+            if d["item_number"].startswith(prefix):
+                d["scale"] = scale
+
     if toy_brand == "Pop Race":
         sub_series = "Regular"
         if "singer" in name or "singer" in series:
@@ -137,7 +261,7 @@ def classify_product(d: dict, toy_brand: str) -> dict:
         else:
             d["finish"] = "Standard"
 
-        # Pop Race Collections (strictly the 7 Wiki categories)
+        # Pop Race Collections (the entries of the wiki's Collection menu)
         series_str = (d.get("series") or "").strip()
         series_lower = series_str.lower()
         
@@ -155,9 +279,11 @@ def classify_product(d: dict, toy_brand: str) -> dict:
             collection = "Blind Box Series"
         elif "xcartoys" in series_lower:
             collection = "Xcartoys China"
+        elif "accessories" in series_lower:
+            collection = "Accessories"
         else:
             collection = "Regular Collection"
-        d["collection"] = collection
+        d["collection"] = d["series"] = collection
 
         # Make Categories classification (Japanese, Japanese Tuners, European, American)
         brand_val = (d.get("brand") or "").strip().lower()
@@ -167,10 +293,14 @@ def classify_product(d: dict, toy_brand: str) -> dict:
         make = "Other"
         japanese_makes = ["hino", "honda", "datsun", "mazda", "mitsubishi", "nissan", "subaru", "suzuki", "toyota"]
         japanese_tuners_makes = ["re amemiya", "eva racing", "evangelion", "pandem", "rwb", "top secret"]
-        european_makes = ["aston martin", "audi", "bentley", "lamborghini", "mclaren", "mercedes-benz", "mercedes", "volkswagen", "vw", "volvo"]
-        american_makes = ["chevrolet", "darwinpro", "ford", "shelby", "singer", "topcar design"]
+        european_makes = ["aston martin", "audi", "bentley", "lamborghini", "mclaren", "mercedes-benz", "mercedes", "volkswagen", "vw", "volvo",
+                          "porsche", "ferrari", "bmw", "pagani", "bugatti", "peugeot"]
+        american_makes = ["chevrolet", "darwinpro", "ford", "shelby", "singer", "topcar", "stinger", "gunther werks"]
         
-        if any(x in make_haystack for x in japanese_tuners_makes):
+        # The wiki files these tuners of German and Japanese cars under American
+        if any(x in make_haystack for x in ["singer", "darwinpro", "topcar", "stinger", "gunther werks"]):
+            make = "American"
+        elif any(x in make_haystack for x in japanese_tuners_makes):
             make = "Japanese Tuners"
         elif any(x in make_haystack for x in japanese_makes):
             make = "Japanese"
@@ -180,8 +310,13 @@ def classify_product(d: dict, toy_brand: str) -> dict:
             make = "American"
         d["make"] = make
 
-        # Remove status entirely
-        d["status"] = None
+        # Partner that produced the model; the column also holds collection names and notes
+        made_by = d.pop("made_by", None) or ""
+        for partner in ("Xcartoys", "INNO64", "Tarmac Works", "MINI GT", "Unique Model", "BM Creations", "PARA64"):
+            if partner.lower() in made_by.lower():
+                d["made_by"] = partner
+                break
+
         d["is_cancelled"] = False
 
         # Enforce Year filter 2019-2026
@@ -256,13 +391,19 @@ def classify_product(d: dict, toy_brand: str) -> dict:
         else:
             d["sub_series"] = d.get("sub_series") or "Regular"
 
+        # Racing series, as in the wiki's menu
+        for series_name, pattern in INNO64_RACING_SERIES:
+            if re.search(pattern, f"{name} {d.get('description') or ''}", re.IGNORECASE):
+                d["racing_series"] = series_name
+                break
+
         # Classify type from parsed metadata
         item_num = (d.get("item_number") or "").upper()
         if "diorama" in name or "kiosk" in name or "dio64" in item_num:
             d["model_type"] = "Diorama"
         elif "resin" in name or "resin" in series or "in18r" in item_num:
             d["model_type"] = "Resin"
-        elif "box set" in name or "boxset" in series or "set" in name:
+        elif "box set" in name or re.search(r"box ?set", series) or "set" in name:
             d["model_type"] = "Box Set"
         else:
             d["model_type"] = "Diecast"
@@ -278,30 +419,6 @@ def classify_product(d: dict, toy_brand: str) -> dict:
                 d["year"] = None
             
     elif toy_brand == "Trends Hobby":
-        # Classify vehicle category from racing livery and car model
-        if "dtm" in name or "dtm" in series:
-            d["series"] = "DTM Series"
-        elif "lemans" in name or "le mans" in name:
-            d["series"] = "Le Mans Series"
-        elif "gt3" in name or "gt world" in name:
-            d["series"] = "GT Series"
-        elif "super gt" in name:
-            d["series"] = "Super GT Series"
-        elif "anniversary" in name or "exclusive" in name or "salon" in name:
-            d["series"] = "Exclusive"
-        else:
-            d["series"] = d.get("series") or "Regular"
-
-        # Vehicle type for Trends Hobby sports/race cars
-        if any(k in name for k in ["gt3", "lemans", "dtm", "super gt", "cup", "race"]):
-            d["vehicle_type"] = "Race Car"
-        elif any(k in name for k in ["tourbillon", "temerario", "huracan", "aventador"]):
-            d["vehicle_type"] = "Supercar"
-        elif any(k in name for k in ["urus", "suv"]):
-            d["vehicle_type"] = "SUV"
-        else:
-            d["vehicle_type"] = "Sports Car"
-
         year_str = d.get("year")
         if year_str:
             try:
