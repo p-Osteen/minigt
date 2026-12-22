@@ -184,3 +184,99 @@ def test_inno64_fandom_accepts_alternate_headers():
     assert len(crawler.saved) == 1
     assert crawler.saved[0]["item_number"] == "IN64-R34-TEST"
     assert crawler.saved[0]["release_year"] == 2021
+
+
+def test_indian_dealer_shorthand_and_negative_cases():
+    assert extract_code("MINI GT", "MINI GT 1340", "MINI GT VOLKSWAGEN ID.BUZZ") == "MGT01340"
+    assert extract_code("MINI GT", "PREORDER MINI GT 1464 BLISTER PACKAGING ETA JULY 2027", "Nissan S15") == "MGT01464"
+    assert extract_code("MINI GT", "KAIDOHOUSE X MINI GT 287", "Nissan Skyline KPGC10") == "KHMG287"
+    assert extract_code("MINI GT", "", "Mini GT Lamborghini Revuelto Verde Citrea Matt #1460 BOX - Pre-Order") == "MGT01460"
+    # Race car numbers, years, and QubeCarz titles must never be treated as MGT codes
+    assert extract_code("MINI GT", "", "Mini GT Porsche 911 GT3 R #77 AO Racing 2024 IMSA") == ""
+    assert extract_code("MINI GT", "", "MINI GT 2019 Aape x Eva Racing GT-R") == ""
+    assert extract_code("MINI GT", "", "MINI GT 1984 Nurburgring Race of Champions Set") == ""
+    assert extract_code("MINI GT", "", "Mini GT QubeCarz Series 2 #007 Skyline") == ""
+    # Tarmac R0C digit-zero typo normalizes to ROC
+    assert extract_code("Tarmac Works", "T64G-047-84R0C11", "Mercedes 190E") == "T64G-047-84ROC11"
+    # KND "BLISTER PACKAGING 1423" shorthand
+    assert extract_code("MINI GT", "PREORDER MINI GT BLISTER PACKAGING 1423 ETA SEP 2027", "Nissan 35GT-RR") == "MGT01423"
+
+
+def test_mts_image_filename_code_and_diecastsilkroad_no_arrival():
+    crawler = FakeCrawler()
+    flags = []
+    crawler.note_availability = lambda tb, code, po: flags.append((tb, code, po))
+
+    # diecastsilkroad omits "pre-order" tags, so it must NOT emit arrived=False
+    dsr_payload = json.dumps({"products": [
+        {"title": "Hyundai STARIA Ambulance", "variants": [{"sku": "MGT01467-L"}], "images": [], "tags": []},
+    ]})
+    parse_retailer_page(
+        crawler, dsr_payload,
+        {"meta": {"kind": "shopify", "page": 1}, "url": "https://diecastsilkroad.com/collections/minigt/products.json?limit=250&page=1"},
+        "MINI GT", lambda _: "Hyundai",
+    )
+    assert flags == []
+
+    # Miniature Toy Shop pre-order category puts Pop Race SKUs in image filenames
+    mts_payload = json.dumps([
+        {
+            "name": "(Pre-Order) Pop Race LB-ER34 Super Silhouette Red (Oct2027)",
+            "sku": "",
+            "description": "",
+            "images": [{"src": "https://miniaturetoyshop.com/wp-content/uploads/2026/12/PR640594-1.jpg"}],
+        }
+    ])
+    parse_retailer_page(
+        crawler, mts_payload,
+        {"meta": {"kind": "wc", "page": 1, "is_po_collection": True}, "url": "https://miniaturetoyshop.com/wp-json/wc/store/v1/products?category=894&per_page=100&page=1"},
+        "Pop Race", lambda _: "Nissan",
+    )
+    assert crawler.saved[-1]["item_number"] == "PR640594"
+    assert crawler.saved[-1]["status"] == "Pre-Order"
+    assert crawler.saved[-1]["release_year"] == 2027
+    assert ("Pop Race", "PR640594", True) in flags
+    # Internal WooCommerce codes must be ignored unless a real manufacturer code is in title
+    assert extract_code("Pop Race", "TW-121226-04", "Pop Race Lamborghini Huracan STO (PR640205)") == "PR640205"
+    assert extract_code("Tarmac Works", "TW-210626-5", "Tarmac Works Mercedes-AMG F1 W14") == ""
+
+
+def test_knd_next_data_and_wc_preorder_parsing():
+    crawler = FakeCrawler()
+    po_flags = []
+    crawler.note_availability = lambda tb, code, po: po_flags.append((tb, code, po))
+
+    knd_html = (
+        '<script id="__NEXT_DATA__" type="application/json">'
+        + json.dumps({"props": {"pageProps": {"ispreorderdata": [
+            {
+                "pro_name": "PREORDER NISSAN LB-SUPER SILHOUETTE (S15) SILVIA RED",
+                "sku": "PREORDER MINI GT 1464 ETA JULY 2027",
+                "is_preorder": 1,
+                "prd_images": [{"pro_images": "mgt1464.jpg"}],
+            }
+        ]}}})
+        + "</script>"
+    )
+    parse_retailer_page(
+        crawler, knd_html,
+        {"meta": {"kind": "knd", "is_po_collection": True}, "url": "https://www.karzanddolls.com/pre-orders/pre-order-mini-gt"},
+        "MINI GT", lambda _: "Nissan",
+    )
+    assert len(crawler.saved) == 1
+    assert crawler.saved[0]["item_number"] == "MGT01464"
+    assert crawler.saved[0]["release_year"] == 2027
+    assert crawler.saved[0]["status"] == "Pre-Order"
+    assert crawler.saved[0]["img_urls"][0].endswith("/mgt1464.jpg")
+    assert ("MINI GT", "MGT01464", True) in po_flags
+
+    wc_json = json.dumps([
+        {"name": "Pop Race Lamborghini Huracan STO (PR64-205)", "sku": "TW-121226-04", "images": []},
+        {"name": "Pop Race Mystery Box", "sku": "PR640999", "images": []},
+    ])
+    parse_retailer_page(
+        crawler, wc_json,
+        {"meta": {"kind": "wc", "page": 1}, "url": "https://tooneywheels.in/wp-json/wc/store/v1/products?page=1"},
+        "Pop Race", lambda _: "Lamborghini",
+    )
+    assert crawler.saved[1]["item_number"] == "PR640205"

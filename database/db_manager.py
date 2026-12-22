@@ -454,6 +454,11 @@ def deduplicate_database() -> None:
 
                 EXPLICIT_MERGES = {
                     "MINI GT": [('MGT00000', 'QZ000')],  # Qube Cars article 000 once read as an MGT number
+                    "Tarmac Works": [
+                        ('T64073RE', 'T64R073RE'),      # retailer dropped R in ROAD64 code
+                        ('T64074WH', 'T64R074WHST'),    # retailer dropped R in ROAD64 code
+                        ('T64GTL052SL', 'T64TL052SL'),  # retailer added G prefix
+                    ],
                     "INNO64": [
                         ('IN62R32JPPC', 'IN64R32JPPC'),  # typo in the shop
                         ('IN64350ZTSTTSTOS1', 'IN64350ZTSTTSTOS'),
