@@ -209,6 +209,7 @@ body:has(dialog[open]) { overflow: hidden; }
 .detail-info h2 { font-size: 20px; line-height: 1.35; margin: 6px 0 18px; }
 .detail-info dl div { display: grid; grid-template-columns: 110px 1fr; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); }
 .detail-info dt { color: var(--text-dim); }
+#detailText:empty { display: none; }
 #detailText { margin-top: 14px; color: var(--text-dim); white-space: pre-line; }
 
 .print-dialog { width: min(460px, 94vw); padding: 22px; }
@@ -261,8 +262,9 @@ legend { font-size: 13px; font-weight: 500; color: var(--text-dim); margin-botto
 }
 
 @media (max-width: 700px) {
-  .detail[open] { grid-template-columns: 1fr; }
-  .detail-photo { min-height: 0; aspect-ratio: 4 / 3; }
+  /* Stacked. Not a grid: its rows shrink to fit the dialog, sliding the text under the photo */
+  .detail[open] { display: block; }
+  .detail-photo { min-height: 0; aspect-ratio: 3 / 2; }
   .detail-info { padding: 18px 18px 24px; }
 }
 
