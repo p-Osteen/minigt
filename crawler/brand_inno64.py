@@ -8,6 +8,11 @@ import unicodedata
 from typing import List, Dict, Set, Optional
 from bs4 import BeautifulSoup
 
+from crawler.diecastsociety import (
+    diecastsociety_tasks,
+    parse_diecastsociety_post,
+    parse_diecastsociety_search,
+)
 from crawler.retailers import parse_retailer_page, retailer_tasks
 from crawler.utils import (
     cell_text,
@@ -103,17 +108,30 @@ class Inno64BrandHandler:
             "url": self.STORE_API.format(page=1),
             "meta": {"page": 1}
         })
-        # 3. INNO64 wiki: the only source with real release dates
-        res = self.crawler.fetch_url(
-            "https://inno64.fandom.com/api.php?action=query&list=allpages&aplimit=500&format=json", use_cache=False
-        )
-        for p in json.loads(res).get("query", {}).get("allpages", []) if res else []:
-            pending.append({
-                "source": "fandom",
-                "url": "https://inno64.fandom.com/api.php?action=parse"
-                       f"&page={urllib.parse.quote(p['title'])}&format=json&prop=text",
-                "meta": {"page_name": p["title"]}
-            })
+        # 3. INNO64 wiki: the only source with real release dates (paginated)
+        apcontinue = ""
+        while True:
+            api_url = (
+                "https://inno64.fandom.com/api.php?action=query&list=allpages&apnamespace=0&aplimit=500&format=json"
+                + (f"&apcontinue={urllib.parse.quote(apcontinue)}" if apcontinue else "")
+            )
+            res = self.crawler.fetch_url(api_url, use_cache=False)
+            if not res:
+                break
+            data = json.loads(res)
+            for p in data.get("query", {}).get("allpages", []):
+                pending.append({
+                    "source": "fandom",
+                    "url": "https://inno64.fandom.com/api.php?action=parse"
+                           f"&page={urllib.parse.quote(p['title'])}&format=json&prop=text",
+                    "meta": {"page_name": p["title"]}
+                })
+            apcontinue = data.get("continue", {}).get("apcontinue", "")
+            if not apcontinue:
+                break
+
+        # 4. DiecastSociety: chronological announcements with exact IN64-* SKUs and target dates
+        pending.extend(diecastsociety_tasks("INNO64"))
 
         return pending + retailer_tasks("INNO64")
 
@@ -124,6 +142,12 @@ class Inno64BrandHandler:
 
         if source == "retailer":
             return parse_retailer_page(self.crawler, html_or_json, task, "INNO64", self._detect_car_brand)
+
+        elif source == "diecastsociety_search":
+            return parse_diecastsociety_search(html_or_json, meta, ("inno64", "inno 64", "inno-models"))
+
+        elif source == "diecastsociety_post":
+            parse_diecastsociety_post(self.crawler, html_or_json, url, "INNO64", self._detect_car_brand)
 
         elif source == "fandom":
             self._parse_fandom_page(html_or_json)
@@ -163,11 +187,13 @@ class Inno64BrandHandler:
             if not rows:
                 continue
             col = {cell_text(rows[0], i).lower(): i for i in range(len(rows[0]))}
-            if "sku" not in col or "description" not in col:
+            sku_idx = next((col[k] for k in ("sku", "code", "item", "item #", "model #") if k in col), -1)
+            desc_idx = next((col[k] for k in ("description", "name", "model", "livery") if k in col), -1)
+            if sku_idx == -1 or desc_idx == -1:
                 continue
             for row in rows[1:]:
-                sku = cell_text(row, col["sku"])
-                name = cell_text(row, col["description"])
+                sku = cell_text(row, sku_idx)
+                name = cell_text(row, desc_idx)
                 if not re.match(r"IN(64|18)", sku, re.I) or not name:
                     continue
                 for extra in ("notes", "color"):
@@ -181,7 +207,7 @@ class Inno64BrandHandler:
                     item_number=sku,
                     product_name=name,
                     brand=self._detect_car_brand(name),
-                    scale="1:64",
+                    scale="1:18" if sku.upper().startswith("IN18") else "1:64",
                     series="Diecast",
                     img_urls=get_row_product_images(photo) if photo else [],
                     source="fandom",

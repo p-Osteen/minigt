@@ -420,6 +420,8 @@ class MINI_GTCrawler:
 
         # --- Normalise item number ---
         clean_num = re.sub(r"[^a-zA-Z0-9]", "", item_number).upper()
+        if toy_brand == "Pop Race" and re.match(r"^PR64\d{1,3}$", clean_num):
+            clean_num = "PR64" + clean_num[4:].zfill(4)
 
         if toy_brand == "MINI GT":
             # --- D-prefix filter: never save these ---
@@ -498,13 +500,13 @@ class MINI_GTCrawler:
                 if existing:
                     # Determine source priorities (lower is higher priority)
                     if toy_brand == "MINI GT":
-                        prio_map = {"official": 1, "myminigt": 2, "fandom": 3}
+                        prio_map = {"official": 1, "myminigt": 2, "fandom": 3, "diecastsociety": 4, "retailer": 9}
                     elif toy_brand == "Tarmac Works":
-                        prio_map = {"shopify": 1, "shopify_json": 1, "fandom": 2}
+                        prio_map = {"shopify": 1, "shopify_json": 1, "fandom": 2, "diecastsociety": 3, "retailer": 9}
                     elif toy_brand == "INNO64":
-                        prio_map = {"official": 1, "woocommerce_detail": 1, "fandom": 2}
+                        prio_map = {"official": 1, "woocommerce_detail": 1, "fandom": 2, "diecastsociety": 3, "retailer": 9}
                     else:  # Pop Race and fallback
-                        prio_map = {"fandom": 1, "fandom_list": 1, "diecastsociety": 2}
+                        prio_map = {"fandom": 1, "fandom_list": 1, "diecastsociety": 2, "retailer": 9}
                     incoming_prio = prio_map.get(source.lower(), 9)
                     existing_prio = prio_map.get((existing.source or "").lower(), 9)
 

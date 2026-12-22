@@ -6,6 +6,11 @@ import urllib.parse
 from typing import List, Dict, Set, Optional
 from bs4 import BeautifulSoup
 
+from crawler.diecastsociety import (
+    diecastsociety_tasks,
+    parse_diecastsociety_post,
+    parse_diecastsociety_search,
+)
 from crawler.retailers import parse_retailer_page, retailer_tasks
 from crawler.utils import cell_text, clean_fandom_image_url, expand_table, get_row_product_images
 
@@ -130,7 +135,15 @@ class MiniGTBrandHandler:
             data = json.loads(res)
             for p in data.get("query", {}).get("allpages", []):
                 page = p["title"].replace(" ", "_")
-                if re.search(r"_(Models|Exclusives|Collection|Sets|Series)$", page) and page not in fandom_pages:
+                if (
+                    re.search(
+                        r"(_(Models|Exclusives|Collection|Sets|Series|Distribution|Preview|Update)|Kaido|Mijo|Qube|BBR|Sinopec|LB_?Works|Toys)",
+                        page,
+                        re.I,
+                    )
+                    and page != "Cancelled_Models"
+                    and page not in fandom_pages
+                ):
                     fandom_pages.append(page)
             apcontinue = data.get("continue", {}).get("apcontinue", "")
             if not apcontinue:
@@ -159,6 +172,9 @@ class MiniGTBrandHandler:
             if url not in crawled:
                 pending.append({"source": "myminigt", "url": url, "meta": {}})
 
+        # 4. DiecastSociety announcements (only lines with explicit MGT/KHMG/KHC codes are kept)
+        pending.extend(diecastsociety_tasks("MINI+GT"))
+
         return pending + retailer_tasks("MINI GT")
 
     @staticmethod
@@ -176,6 +192,10 @@ class MiniGTBrandHandler:
             self._parse_official_detail(html_or_json, meta["brand_page_name"])
         elif source == "fandom":
             self._parse_fandom_page(html_or_json, meta["page_name"])
+        elif source == "diecastsociety_search":
+            return parse_diecastsociety_search(html_or_json, meta, ("mini gt", "minigt", "kaido house"))
+        elif source == "diecastsociety_post":
+            parse_diecastsociety_post(self.crawler, html_or_json, url, "MINI GT", self._detect_car_brand)
         elif source == "retailer":
             return parse_retailer_page(self.crawler, html_or_json, task, "MINI GT", self._detect_car_brand)
         elif source == "myminigt":

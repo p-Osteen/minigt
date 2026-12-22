@@ -6,6 +6,11 @@ import urllib.parse
 from typing import List, Dict, Set, Optional
 from bs4 import BeautifulSoup
 
+from crawler.diecastsociety import (
+    diecastsociety_tasks,
+    parse_diecastsociety_post,
+    parse_diecastsociety_search,
+)
 from crawler.retailers import parse_retailer_page, retailer_tasks
 from crawler.utils import cell_text, clean_fandom_image_url, expand_table, get_row_product_images
 
@@ -42,7 +47,7 @@ class TarmacWorksBrandHandler:
                 pages = data.get("query", {}).get("allpages", [])
                 for p in pages:
                     page_name = p["title"]
-                    if any(x in page_name.lower() for x in [":", "main page", "list of"]):
+                    if any(x in page_name.lower() for x in [":", "main page"]):
                         continue
                     page_api = (f"https://tarmacworks.fandom.com/api.php?action=parse"
                                 f"&page={urllib.parse.quote(page_name)}&format=json&prop=text")
@@ -58,6 +63,9 @@ class TarmacWorksBrandHandler:
                 logger.error(f"Error fetching Tarmac Works allpages: {e}")
                 break
 
+        # 3. DiecastSociety announcements (only lines carrying explicit Tarmac SKUs are kept)
+        pending.extend(diecastsociety_tasks("Tarmac+Works"))
+
         return pending + retailer_tasks("Tarmac Works")
 
     def parse_task(self, html_or_json: str, task: Dict) -> Optional[List[Dict]]:
@@ -65,6 +73,10 @@ class TarmacWorksBrandHandler:
         meta = task["meta"]
         if source == "retailer":
             return parse_retailer_page(self.crawler, html_or_json, task, "Tarmac Works", self._detect_car_brand)
+        elif source == "diecastsociety_search":
+            return parse_diecastsociety_search(html_or_json, meta, ("tarmac works", "tarmac"))
+        elif source == "diecastsociety_post":
+            parse_diecastsociety_post(self.crawler, html_or_json, task["url"], "Tarmac Works", self._detect_car_brand)
 
         elif source == "shopify_json":
             try:

@@ -6,6 +6,12 @@ import urllib.parse
 from typing import List, Dict, Set, Optional
 from bs4 import BeautifulSoup
 
+from crawler.diecastsociety import (
+    diecastsociety_tasks,
+    normalize_ds_code,
+    parse_diecastsociety_post,
+    parse_diecastsociety_search,
+)
 from crawler.retailers import parse_retailer_page, retailer_tasks
 from crawler.utils import (
     cell_text,
@@ -293,12 +299,8 @@ class PopRaceBrandHandler:
                 logger.error(f"Error fetching Pop Race allpages: {e}")
                 break
 
-        # 3. DiecastSociety Pop Race Search
-        pending.append({
-            "source": "diecastsociety_search",
-            "url": "https://diecastsociety.com/page/1/?s=Pop+Race",
-            "meta": {"page": 1}
-        })
+        # 3. DiecastSociety Pop Race Search (shared parser)
+        pending.extend(diecastsociety_tasks("Pop+Race"))
 
         return pending + retailer_tasks("Pop Race")
 
@@ -313,9 +315,12 @@ class PopRaceBrandHandler:
         elif source == "retailer":
             return parse_retailer_page(self.crawler, html_or_json, task, "Pop Race", self._detect_car_brand)
         elif source == "diecastsociety_search":
-            return self._parse_diecastsociety_search(html_or_json, meta)
+            return parse_diecastsociety_search(html_or_json, meta, ("pop race", "pop-race", "poprace"))
         elif source == "diecastsociety_post":
-            self._parse_diecastsociety_post(html_or_json, task["url"])
+            parse_diecastsociety_post(
+                self.crawler, html_or_json, task["url"], "Pop Race", self._detect_car_brand,
+                default_series="Regular Collection",
+            )
         return None
 
     def _parse_fandom_list(self, html_or_json: str, meta: Dict) -> Optional[List[Dict]]:
@@ -474,7 +479,7 @@ class PopRaceBrandHandler:
                     attributes["made_by"] = {"xcartoys": "Xcartoys"}.get(made_by.lower(), made_by)
 
                 self.crawler._save_or_merge_product(
-                    item_number=item_number,
+                    item_number=normalize_ds_code("Pop Race", item_number),
                     product_name=product_name,
                     brand=car_brand,
                     scale="1:64",
