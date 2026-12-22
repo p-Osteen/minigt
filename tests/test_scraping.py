@@ -7,10 +7,12 @@ from bs4 import BeautifulSoup
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from crawler.brand_inno64 import Inno64BrandHandler
 from crawler.brand_poprace import PopRaceBrandHandler
 from crawler.brand_tarmacworks import TarmacWorksBrandHandler
 from crawler.crawler import MINI_GTCrawler, availability_key
-from crawler.retailers import clean_title, extract_code
+from crawler.diecastsociety import normalize_ds_code, parse_diecastsociety_post
+from crawler.retailers import clean_title, extract_code, parse_retailer_page
 from crawler.utils import cell_text, expand_table, tidy_capitals
 from database.classify import car_brand_from_name, classify_product
 
@@ -132,3 +134,53 @@ def test_bbr_code_and_stale_cancelled_flag():
     }, "MINI GT")
     assert (product["code"], product["product_name"]) == ("BBRDIE6427", "Alfa Romeo 33 Stradale")
     assert product["is_cancelled"] is False
+
+
+def test_diecastsociety_inno64_parsing_and_year():
+    crawler = FakeCrawler()
+    html = (
+        '<div class="entry-content">'
+        '<p>INNO64 is back with new models targeted for April 2027.</p>'
+        '<p>IN64-R35DP-WBK – DARWIN PRO R35 “LIFETIME” WBK (With Chase Car)</p>'
+        '<p>IN64-MM-P1-01- Mad Mike P1 GTR-X “Madmac” Drift Car</p>'
+        '<p>Product# See above</p>'
+        '</div>'
+    )
+    parse_diecastsociety_post(crawler, html, "https://diecastsociety.com/test/", "INNO64", lambda _: "Nissan")
+    assert len(crawler.saved) == 2
+    assert crawler.saved[0]["item_number"] == "IN64-R35DP-WBK"
+    assert "Chase" not in crawler.saved[0]["product_name"]
+    assert crawler.saved[0]["release_year"] == 2027
+    assert crawler.saved[1]["item_number"] == "IN64-MM-P1-01"
+    assert crawler.saved[1]["product_name"].startswith("Mad Mike")
+
+
+def test_poprace_and_retailer_normalization_and_filters():
+    assert normalize_ds_code("Pop Race", "PR64-282") == "PR640282"
+    assert normalize_ds_code("Pop Race", "PR64282") == "PR640282"
+    assert extract_code("Pop Race", "PRT-005", "") == "PRT005"
+    assert extract_code("Pop Race", "PRE-036", "") == "PRE036"
+    assert extract_code("MINI GT", "KHC0027", "") == "KHC0027"
+    assert extract_code("INNO64", "IN64-997PP-PIG-50", "") == "IN64-997PP-PIG"
+
+    crawler = FakeCrawler()
+    crawler.note_availability = lambda *a, **kw: None
+    payload = json.dumps({"products": [
+        {"title": "Mystery Amazement box Kaido,Tarmac,Pop Race", "variants": [{"sku": "PR640111"}], "images": [], "tags": []},
+        {"title": "Pop Race Honda Civic PR640112", "variants": [{"sku": "PR640112/Chase"}], "images": [], "tags": []},
+        {"title": "Pop Race Porsche 911 PR64-113", "variants": [{"sku": "PRE010-Chase/Damaged"}], "images": [], "tags": []},
+        {"title": "Pop Race Mazda RX-7 PR64-282", "variants": [{"sku": "PR64-282"}], "images": [], "tags": []},
+    ]})
+    parse_retailer_page(crawler, payload, {"meta": {"page": 1}, "url": "https://x/products.json?page=1"}, "Pop Race", lambda _: "Mazda")
+    assert [p["item_number"] for p in crawler.saved] == ["PR640282"]
+
+
+def test_inno64_fandom_accepts_alternate_headers():
+    crawler = FakeCrawler()
+    Inno64BrandHandler(crawler).parse_task(wiki_page(
+        "<table><tr><th>Date</th><th>Code</th><th>Model</th></tr>"
+        "<tr><td>2021</td><td>IN64-R34-TEST</td><td>Nissan Skyline GT-R R34</td></tr></table>"
+    ), {"source": "fandom", "meta": {"page_name": "Test"}, "url": "https://inno64.fandom.com/"})
+    assert len(crawler.saved) == 1
+    assert crawler.saved[0]["item_number"] == "IN64-R34-TEST"
+    assert crawler.saved[0]["release_year"] == 2021

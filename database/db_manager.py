@@ -337,9 +337,15 @@ def deduplicate_database() -> None:
 
             same_words = len(t1.split()) >= 2 and set(t1.split()) == set(t2.split())
 
-            # The Pop Race wiki lists older models under an S-code (S1301) and a PR64 code
-            if brand_name == "Pop Race" and same_words:
-                if bool(re.match(r'S\d', p1.item_number)) != bool(re.match(r'S\d', p2.item_number)):
+            # The Pop Race wiki lists older models under an S-code (S1301) and a PR64 code,
+            # and occasionally drops the leading zero (PR64282 vs PR640282).
+            if brand_name == "Pop Race":
+                c1, c2 = clean_sku(p1.item_number), clean_sku(p2.item_number)
+                n1 = "PR64" + c1[4:].zfill(4) if re.match(r'^PR64\d{1,3}$', c1) else c1
+                n2 = "PR64" + c2[4:].zfill(4) if re.match(r'^PR64\d{1,3}$', c2) else c2
+                if n1 == n2 and c1 != c2:
+                    return True, f"Pop Race zero-pad variant: '{c1}' vs '{c2}'"
+                if same_words and bool(re.match(r'S\d', p1.item_number)) != bool(re.match(r'S\d', p2.item_number)):
                     return True, f"Pop Race S-code vs model number: '{t1[:30]}'"
 
             # Tarmac sells some models a second time as an "-ST" pack
@@ -360,7 +366,7 @@ def deduplicate_database() -> None:
             return False, None
 
         total_deleted = 0
-        prio_map = {"official": 1, "shopify": 2, "myminigt": 3, "fandom": 4}
+        prio_map = {"official": 1, "shopify": 2, "myminigt": 3, "fandom": 4, "diecastsociety": 5, "retailer": 9}
 
         with get_db_session() as session:
             for brand_name, model_cls in BRAND_MODELS.items():
@@ -409,6 +415,10 @@ def deduplicate_database() -> None:
                         by_title[' '.join(sorted(set(t.split())))].append(p.item_number)
                     if brand_name == "Tarmac Works":
                         by_canonical[re.sub(r'ST$', '', clean_sku(p.item_number))].append(p.item_number)
+                    if brand_name == "Pop Race":
+                        pc = clean_sku(p.item_number)
+                        if re.match(r'^PR64\d{1,4}$', pc):
+                            by_canonical["PR64" + pc[4:].zfill(4)].append(p.item_number)
                     if brand_name == "MINI GT":
                         by_canonical[canonical_code(p.item_number)].append(p.item_number)
                         qube = re.match(r'QZ(\d{3})$|(\d{3})QZ', clean_sku(p.item_number))
@@ -447,6 +457,7 @@ def deduplicate_database() -> None:
                     "INNO64": [
                         ('IN62R32JPPC', 'IN64R32JPPC'),  # typo in the shop
                         ('IN64350ZTSTTSTOS1', 'IN64350ZTSTTSTOS'),
+                        ('IN64S200JSMAOU', 'IN64S2000JSMAOU'),  # typo in DiecastSociety post
                     ],
                 }
                 if brand_name in EXPLICIT_MERGES:
@@ -516,12 +527,20 @@ def deduplicate_database() -> None:
                             if not winner.status or winner.status.lower() == "released":
                                 winner.status = "Cancelled"
 
+                    # Pop Race 3-digit codes should be normalized to 4-digit canonical form
+                    if brand_name == "Pop Race" and re.match(r'^PR64\d{1,3}$', clean_sku(winner.item_number)):
+                        norm_pr = "PR64" + clean_sku(winner.item_number)[4:].zfill(4)
+                        if norm_pr not in prod_map:
+                            winner.item_number = norm_pr
+
                     for loser in losers:
                         session.delete(loser)
                         brand_deleted += 1
 
                 # Clean up titles, typos, and (Copy) across all products of this brand
                 for p in products:
+                    if p in session.deleted:
+                        continue
                     if p.product_name:
                         new_name = re.sub(r'\s+', ' ', p.product_name)
                         new_name = re.sub(r'^KH[C\u0421]\d{4}\s+', '', new_name)  # code repeated in the name
@@ -529,6 +548,11 @@ def deduplicate_database() -> None:
                         # A misprint on the official site: every other source says MGT00108
                         if p.item_number == 'MGT000108R':
                             p.item_number = 'MGT00108'
+                        # Keep Pop Race 3-digit PR64 codes padded to 4 digits when no collision exists
+                        if brand_name == "Pop Race" and p.item_number in prod_map and re.match(r'^PR64\d{1,3}$', clean_sku(p.item_number)):
+                            norm_pr = "PR64" + clean_sku(p.item_number)[4:].zfill(4)
+                            if norm_pr not in prod_map and not session.query(model_cls).filter(model_cls.item_number == norm_pr).first():
+                                p.item_number = norm_pr
                         new_name = re.sub(r'\s*\(Copy\)\s*', '', new_name, flags=re.IGNORECASE)
                         new_name = re.sub(r'\bSliver\b', 'Silver', new_name, flags=re.IGNORECASE)
                         new_name = re.sub(r'\bHurancan\b', 'Huracan', new_name, flags=re.IGNORECASE)
